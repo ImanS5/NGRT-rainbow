@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import numpy as np
 from astropy.io import fits
 import matplotlib.pyplot as plt
-from matplotlib.widgets import Button, RadioButtons, Slider
+from matplotlib.widgets import Button, CheckButtons, RadioButtons, Slider
 from scipy.ndimage import distance_transform_edt, gaussian_filter
 
 BAND_SPECS = {
@@ -19,7 +20,7 @@ BAND_SPECS = {
     "F213": {"lam": 2.13, "width": 0.31, "gain": 1.00, "lift": 0.00, "soft": 3.0, "role": "rgb"},
 }
 
-STRETCH_MODES = ("asinh", "mtf", "ghs", "log", "linear")
+STRETCH_MODES = ("linear", "asinh", "mtf", "ghs", "log")
 
 DARK_THEME = {
     "bg": "#0e1116",
@@ -30,6 +31,19 @@ DARK_THEME = {
     "accent": "#58a6ff",
     "btn_hover": "#232b36",
 }
+
+
+def next_available_path(directory: Path, stem: str, ext: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    candidate = directory / f"{stem}{ext}"
+    if not candidate.exists():
+        return candidate
+    idx = 1
+    while True:
+        candidate = directory / f"{stem}_{idx:02d}{ext}"
+        if not candidate.exists():
+            return candidate
+        idx += 1
 
 
 def pick_directory(title: str, initial: Path | None = None) -> Path | None:
@@ -141,22 +155,22 @@ def stretch_band(
     if mode == "linear":
         return x.astype(np.float32)
     if mode == "asinh":
-        k = max(float(soft), 1e-3)
+        k = max(float(soft), 0.1)
         return (np.arcsinh(x * k) / np.arcsinh(k)).astype(np.float32)
     if mode == "log":
-        k = max(float(soft), 1e-3)
+        k = max(float(soft), 0.1)
         return (np.log1p(x * k) / np.log1p(k)).astype(np.float32)
     if mode == "mtf":
-        m = float(np.clip(midtone, 1e-3, 0.999))
-        xn = x / (1.0 + x)
+        m = float(np.clip(midtone, 0.02, 0.98))
+        xn = x / (x + 8.0)
         num = (m - 1.0) * xn
         den = (2.0 * m - 1.0) * xn - m
         safe_den = np.where(np.abs(den) < 1e-9, 1e-9, den)
-        return np.clip(num / safe_den, 0.0, 2.0).astype(np.float32)
+        return np.clip(num / safe_den, 0.0, 1.5).astype(np.float32)
     if mode == "ghs":
-        b = max(float(ghs_b), 1e-3)
+        b = max(float(ghs_b), 0.1)
         sp = max(float(soft), 0.5)
-        return (np.log1p(b * x) / np.log1p(b * sp)).astype(np.float32)
+        return (np.log1p(b * x) / np.maximum(np.log1p(b * (x + sp)), 1e-6)).astype(np.float32)
 
     raise ValueError(f"Unknown stretch mode: {mode}")
 
@@ -182,6 +196,14 @@ def apply_dark_theme(fig, ax, controls) -> None:
         for spine in rax.spines.values():
             spine.set_edgecolor(t["border"])
         for lbl in radio.labels:
+            lbl.set_color(t["text"])
+
+    for check in controls.get("checks", []):
+        cax = check.ax
+        cax.set_facecolor(t["panel"])
+        for spine in cax.spines.values():
+            spine.set_edgecolor(t["border"])
+        for lbl in check.labels:
             lbl.set_color(t["text"])
 
     for button in controls["buttons"]:
@@ -219,6 +241,9 @@ def launch_viewer(
         b: wave_rgb(BAND_SPECS[b]["lam"], BAND_SPECS[b]["width"], width_desat=width_desat)
         for b in present
     }
+
+    auto_norm = {"active": True}
+    soft_roll = {"active": True}
     locked_denom = {"value": None}
 
     def compose_raw_rgb(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix):
@@ -261,29 +286,32 @@ def launch_viewer(
         return rgb
 
     def compute_denom(rgb, norm_pct):
-        active = rgb.max(axis=-1) > 1e-4
-        ref = rgb[active] if np.any(active) else rgb.reshape(-1, 3)
+        luma = rgb.max(axis=-1)
+        active = luma > 1e-4
+        ref = luma[active] if np.any(active) else luma.ravel()
         return max(float(np.percentile(ref, norm_pct)), 1e-6)
 
-    def finalize_frame(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix, norm_pct, ev, lock_denom):
+    def finalize_frame(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix, norm_pct, ev):
         rgb = compose_raw_rgb(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix)
-        if not lock_denom or locked_denom["value"] is None:
+        if auto_norm["active"] or locked_denom["value"] is None:
             locked_denom["value"] = compute_denom(rgb, norm_pct)
         scaled = (rgb / locked_denom["value"]) * (2.0 ** ev)
-        rolled = np.arcsinh(scaled * 1.2) / np.arcsinh(1.2)
-        return np.clip(rolled, 0.0, 2.0).astype(np.float32)
+        if soft_roll["active"]:
+            rolled = np.arcsinh(scaled * 1.35) / np.arcsinh(1.35)
+            return np.clip(rolled, 0.0, 2.0).astype(np.float32)
+        return np.clip(scaled, 0.0, 2.0).astype(np.float32)
 
-    fig, ax = plt.subplots(figsize=(11.5, 10.6))
+    fig, ax = plt.subplots(figsize=(11.8, 10.6))
     row_h = 0.022
     bottom_pad = 0.17 + len(present) * (row_h + 0.006) + 0.06
-    plt.subplots_adjust(left=0.06, bottom=bottom_pad, right=0.96, top=0.96)
+    plt.subplots_adjust(left=0.14, bottom=bottom_pad, right=0.96, top=0.96)
 
     init_params = {
         b: (BAND_SPECS[b]["gain"], BAND_SPECS[b]["lift"], BAND_SPECS[b]["soft"])
         for b in present
     }
     frame0 = finalize_frame(
-        preview_bands, init_params, "asinh", 0.25, 1.5, 0.25, 0.5, 0.65, 99.9, 0.0, lock_denom=True
+        preview_bands, init_params, "linear", 0.25, 1.5, 0.25, 0.5, 0.65, 99.95, 0.0
     )
     artist = ax.imshow(np.clip(frame0, 0.0, 1.0))
     ax.axis("off")
@@ -292,36 +320,41 @@ def launch_viewer(
     for i, b in enumerate(present):
         y = bottom_pad - 0.05 - i * (row_h + 0.006)
         spec = BAND_SPECS[b]
-        sg = Slider(plt.axes([0.14, y, 0.22, row_h]), f"{b} gain", 0.0, 2.5, valinit=spec["gain"])
-        sl = Slider(plt.axes([0.44, y, 0.20, row_h]), "lift", -1.0, 3.0, valinit=spec["lift"])
-        ss = Slider(plt.axes([0.72, y, 0.22, row_h]), "curve", 0.2, 12.0, valinit=spec["soft"])
+        sg = Slider(plt.axes([0.21, y, 0.20, row_h]), f"{b} gain", 0.0, 2.5, valinit=spec["gain"])
+        sl = Slider(plt.axes([0.48, y, 0.19, row_h]), "lift", -1.0, 3.0, valinit=spec["lift"])
+        ss = Slider(plt.axes([0.74, y, 0.20, row_h]), "curve", 0.2, 12.0, valinit=spec["soft"])
         sliders[b] = (sg, sl, ss)
 
-    s_shelf = Slider(plt.axes([0.14, 0.105, 0.36, row_h]), "F146 shelf (Y>G>C)", 0.0, 1.0, valinit=0.5)
-    s_smix = Slider(plt.axes([0.60, 0.105, 0.34, row_h]), "shelf mix", 0.0, 1.0, valinit=0.65)
-    s_luma = Slider(plt.axes([0.14, 0.065, 0.24, row_h]), "F146 luma", 0.0, 0.8, valinit=0.25)
-    s_ev = Slider(plt.axes([0.46, 0.065, 0.22, row_h]), "EV", -3.0, 3.0, valinit=0.0)
-    s_norm = Slider(plt.axes([0.75, 0.065, 0.19, row_h]), "norm pct", 98.0, 99.99, valinit=99.9)
-    s_mid = Slider(plt.axes([0.14, 0.025, 0.24, row_h]), "MTF mid", 0.02, 0.90, valinit=0.25)
-    s_ghs = Slider(plt.axes([0.46, 0.025, 0.22, row_h]), "GHS b", 0.1, 8.0, valinit=1.5)
+    s_shelf = Slider(plt.axes([0.24, 0.105, 0.30, row_h]), "F146 shelf", 0.0, 1.0, valinit=0.5)
+    s_smix = Slider(plt.axes([0.64, 0.105, 0.30, row_h]), "shelf mix", 0.0, 1.0, valinit=0.65)
+    s_luma = Slider(plt.axes([0.24, 0.065, 0.22, row_h]), "F146 luma", 0.0, 0.8, valinit=0.25)
+    s_ev = Slider(plt.axes([0.53, 0.065, 0.19, row_h]), "EV", -3.0, 3.0, valinit=0.0)
+    s_norm = Slider(plt.axes([0.78, 0.065, 0.16, row_h]), "norm pct", 98.0, 99.99, valinit=99.95)
+    s_mid = Slider(plt.axes([0.24, 0.025, 0.20, row_h]), "MTF mid", 0.02, 0.90, valinit=0.25)
+    s_ghs = Slider(plt.axes([0.51, 0.025, 0.18, row_h]), "GHS b", 0.1, 8.0, valinit=1.5)
 
-    rax = plt.axes([0.005, bottom_pad - 0.05 - (len(present) - 1) * (row_h + 0.006), 0.085, 0.20])
+    rax = plt.axes([0.015, bottom_pad - 0.05 - (len(present) - 1) * (row_h + 0.006), 0.095, 0.20])
     radio_mode = RadioButtons(rax, STRETCH_MODES, active=0)
-    mode_badge = fig.text(0.01, 0.025, "mode: asinh", color=DARK_THEME["accent"], fontsize=9)
 
-    btn_lock = Button(plt.axes([0.71, 0.020, 0.08, 0.036]), "Re-Norm")
-    btn_reset = Button(plt.axes([0.80, 0.020, 0.07, 0.036]), "Reset")
-    btn_exp = Button(plt.axes([0.88, 0.020, 0.09, 0.036]), "Export f32")
+    chk_ax = plt.axes([0.015, 0.065, 0.115, 0.075])
+    checks = CheckButtons(chk_ax, ["Auto Norm", "Soft Roll"], [True, True])
+    mode_badge = fig.text(0.015, 0.025, "mode: linear", color=DARK_THEME["accent"], fontsize=9)
 
-    lock_state = {"locked": True}
-    timer = fig.canvas.new_timer(interval=50)
+    btn_lock = Button(plt.axes([0.72, 0.020, 0.08, 0.036]), "Re-Norm")
+    btn_reset = Button(plt.axes([0.81, 0.020, 0.07, 0.036]), "Reset")
+    btn_exp = Button(plt.axes([0.89, 0.020, 0.08, 0.036]), "Export f32")
+
+    timer = fig.canvas.new_timer(interval=60)
     timer.single_shot = True
 
     def current_params():
         return {b: tuple(s.val for s in sliders[b]) for b in present}
 
     def sync_mode_colors(mode: str):
-        mode_badge.set_text(f"mode: {mode}")
+        tags = [f"mode: {mode}"]
+        if soft_roll["active"]:
+            tags.append("roll")
+        mode_badge.set_text(" + ".join(tags))
         for _, _, ss in sliders.values():
             ss.label.set_color(DARK_THEME["muted"] if mode in ("mtf", "linear") else DARK_THEME["text"])
         s_mid.label.set_color(DARK_THEME["text"] if mode == "mtf" else DARK_THEME["muted"])
@@ -341,7 +374,6 @@ def launch_viewer(
             s_smix.val,
             s_norm.val,
             s_ev.val,
-            lock_denom=lock_state["locked"],
         )
         artist.set_data(np.clip(frame, 0.0, 1.0))
         fig.canvas.draw_idle()
@@ -356,19 +388,21 @@ def launch_viewer(
         sg.on_changed(schedule_update)
         sl.on_changed(schedule_update)
         ss.on_changed(schedule_update)
-    for sl in (s_shelf, s_smix, s_luma, s_ev, s_mid, s_ghs):
+    for sl in (s_shelf, s_smix, s_luma, s_ev, s_norm, s_mid, s_ghs):
         sl.on_changed(schedule_update)
 
-    def on_norm_change(_val):
-        locked_denom["value"] = None
+    def on_check(label):
+        if label == "Auto Norm":
+            auto_norm["active"] = not auto_norm["active"]
+        elif label == "Soft Roll":
+            soft_roll["active"] = not soft_roll["active"]
         schedule_update()
 
-    s_norm.on_changed(on_norm_change)
+    checks.on_clicked(on_check)
     radio_mode.on_clicked(schedule_update)
 
     def on_renorm(_event):
         locked_denom["value"] = None
-        lock_state["locked"] = True
         render_now()
 
     def on_reset(_event):
@@ -381,7 +415,7 @@ def launch_viewer(
         s_smix.set_val(0.65)
         s_luma.set_val(0.25)
         s_ev.set_val(0.0)
-        s_norm.set_val(99.9)
+        s_norm.set_val(99.95)
         s_mid.set_val(0.25)
         s_ghs.set_val(1.5)
         locked_denom["value"] = None
@@ -389,9 +423,10 @@ def launch_viewer(
 
     def on_export(_event):
         mode = radio_mode.value_selected
+        params = current_params()
         rgb = compose_raw_rgb(
             raw_bands,
-            current_params(),
+            params,
             mode,
             s_mid.val,
             s_ghs.val,
@@ -400,13 +435,32 @@ def launch_viewer(
             s_smix.val,
         )
         denom = locked_denom["value"] or compute_denom(rgb, s_norm.val)
-        full = np.clip((rgb / denom) * (2.0 ** s_ev.val), 0.0, 2.0).astype(np.float32)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out = out_dir / f"roman_wfi_{mode}_f32.tif"
+        scaled = (rgb / denom) * (2.0 ** s_ev.val)
+        if soft_roll["active"]:
+            full = np.clip(np.arcsinh(scaled * 1.35) / np.arcsinh(1.35), 0.0, 2.0).astype(np.float32)
+        else:
+            full = np.clip(scaled, 0.0, 2.0).astype(np.float32)
+
+        tif_path = next_available_path(out_dir, f"roman_wfi_{mode}_f32", ".tif")
+        meta_path = tif_path.with_suffix(".json")
         try:
             import tifffile
-            tifffile.imwrite(out, full)
-            print(f"Exported full-res float32 TIFF: {out}")
+            tifffile.imwrite(tif_path, full)
+            meta = {
+                "mode": mode,
+                "soft_roll": soft_roll["active"],
+                "auto_norm": auto_norm["active"],
+                "ev": float(s_ev.val),
+                "norm_pct": float(s_norm.val),
+                "f146_luma": float(s_luma.val),
+                "f146_shelf": float(s_shelf.val),
+                "shelf_mix": float(s_smix.val),
+                "mtf_mid": float(s_mid.val),
+                "ghs_b": float(s_ghs.val),
+                "bands": {b: {"gain": params[b][0], "lift": params[b][1], "curve": params[b][2]} for b in present},
+            }
+            meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            print(f"Exported: {tif_path} (+ sidecar {meta_path.name})")
         except Exception as e:
             print("tifffile export failed:", e)
 
@@ -423,10 +477,11 @@ def launch_viewer(
         {
             "sliders": all_sliders,
             "radios": [radio_mode],
+            "checks": [checks],
             "buttons": [btn_lock, btn_reset, btn_exp],
         },
     )
-    sync_mode_colors("asinh")
+    sync_mode_colors("linear")
     plt.show()
 
 
