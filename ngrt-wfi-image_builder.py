@@ -4,9 +4,14 @@ import argparse
 import json
 from pathlib import Path
 import numpy as np
+from astropy.coordinates import SkyCoord
 from astropy.io import fits
+import astropy.units as u
+from astropy.wcs import WCS
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Button, CheckButtons, RadioButtons, Slider
+from reproject import reproject_interp
+from reproject.mosaicking import find_optimal_celestial_wcs
 from scipy.ndimage import distance_transform_edt, gaussian_filter
 
 BAND_SPECS = {
@@ -90,6 +95,92 @@ def resolve_viewer_dirs(
     return masters_dir, out_dir
 
 
+def _extract_celestial_wcs(header: fits.Header) -> WCS | None:
+    try:
+        wcs = WCS(header, relax=True).celestial
+        if wcs.has_celestial:
+            return wcs
+    except Exception:
+        return None
+    return None
+
+
+def _scale_wcs_to_max_dim(wcs: WCS, shape: tuple[int, int], max_dim: int) -> tuple[WCS, tuple[int, int]]:
+    h, w = shape
+    peak = max(h, w)
+    if max_dim <= 0 or peak <= max_dim:
+        return wcs, shape
+    factor = peak / float(max_dim)
+    out_wcs = wcs.deepcopy()
+    if out_wcs.wcs.has_cd():
+        out_wcs.wcs.cd = out_wcs.wcs.cd * factor
+    else:
+        out_wcs.wcs.cdelt = out_wcs.wcs.cdelt * factor
+    out_wcs.wcs.crpix = [
+        (out_wcs.wcs.crpix[0] - 0.5) / factor + 0.5,
+        (out_wcs.wcs.crpix[1] - 0.5) / factor + 0.5,
+    ]
+    new_h = max(1, int(np.ceil(h / factor)))
+    new_w = max(1, int(np.ceil(w / factor)))
+    return out_wcs, (new_h, new_w)
+
+
+def build_bands_union_wcs(
+    items: list[tuple[str, np.ndarray, WCS | None]],
+    max_union_dim: int = 8192,
+) -> tuple[WCS, tuple[int, int]] | tuple[None, None]:
+    wcs_inputs = [(arr, wcs) for _, arr, wcs in items if wcs is not None]
+    if not wcs_inputs:
+        return None, None
+
+    try:
+        union_wcs, union_shape = find_optimal_celestial_wcs(wcs_inputs)
+        if union_shape[0] > 0 and union_shape[1] > 0:
+            return _scale_wcs_to_max_dim(union_wcs, (int(union_shape[0]), int(union_shape[1])), max_union_dim)
+    except Exception as exc:
+        print(f"[WARN] find_optimal_celestial_wcs failed ({exc}); using bounding-box union.")
+
+    ras, decs, scales = [], [], []
+    for _, arr, wcs in items:
+        if wcs is None:
+            continue
+        h, w = arr.shape
+        xs = np.linspace(0, w - 1, 5)
+        ys = np.linspace(0, h - 1, 5)
+        gx, gy = np.meshgrid(xs, ys)
+        sky = wcs.pixel_to_world(gx.ravel(), gy.ravel())
+        if isinstance(sky, (list, tuple)):
+            sky = sky[0]
+        sc = SkyCoord(sky.ra, sky.dec, frame="icrs")
+        ras.append(sc.ra.deg)
+        decs.append(sc.dec.deg)
+        px_scale = wcs.proj_plane_pixel_scales()
+        scales.append(float(np.mean([s.to(u.deg).value for s in px_scale])))
+
+    if not ras:
+        return None, None
+
+    ra_deg = np.concatenate(ras)
+    dec_deg = np.concatenate(decs)
+    if (ra_deg.max() - ra_deg.min()) > 180.0:
+        ra_deg = np.where(ra_deg > 180.0, ra_deg - 360.0, ra_deg)
+
+    ra_c = float(np.mean(ra_deg)) % 360.0
+    dec_c = float(np.mean(dec_deg))
+    scale_deg = max(float(np.median(scales)), 1e-7)
+    cos_dec = max(np.cos(np.deg2rad(dec_c)), 1e-3)
+
+    out_w = max(64, int(np.ceil((ra_deg.max() - ra_deg.min()) * cos_dec / scale_deg)) + 16)
+    out_h = max(64, int(np.ceil((dec_deg.max() - dec_deg.min()) / scale_deg)) + 16)
+
+    out_wcs = WCS(naxis=2)
+    out_wcs.wcs.crpix = [out_w / 2.0, out_h / 2.0]
+    out_wcs.wcs.cdelt = [-scale_deg, scale_deg]
+    out_wcs.wcs.crval = [ra_c, dec_c]
+    out_wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    return _scale_wcs_to_max_dim(out_wcs, (out_h, out_w), max_union_dim)
+
+
 def heal_and_bg(arr: np.ndarray, max_dist: float = 12.0, halo_sigma: float = 16.0) -> np.ndarray:
     a = np.asarray(arr, dtype=np.float32)
     mask = ~np.isfinite(a)
@@ -123,12 +214,6 @@ def spectral_band_rgb(
     color_space: str = "srgb",
     width_desat: float = 0.35,
 ) -> np.ndarray:
-    """
-    Monotonic wavelength-to-RGB chromatic mapping matching Roman WFI effective-area
-    ordering: short optical bands (F062/F087) -> blue/violet, mid NIR (F106-F158)
-    -> cyan/green/amber, long IR (F184/F213) -> orange/red. Avoids synthetic XYZ
-    clip-and-renormalize inversion.
-    """
     t = float(np.clip((lam_um - 0.62) / (2.13 - 0.62), 0.0, 1.0))
 
     r = np.clip((t - 0.34) / 0.52, 0.0, 1.0) ** 0.85 + 0.16 * np.exp(-0.5 * ((t - 0.0) / 0.16) ** 2)
@@ -154,11 +239,11 @@ def f146_shelf_rgb(shelf: float, color_space: str = "srgb") -> np.ndarray:
     green = np.array([0.18, 1.00, 0.32], dtype=np.float64)
     cyan = np.array([0.10, 0.85, 1.00], dtype=np.float64)
     if s < 0.5:
-        u = s / 0.5
-        out = (1.0 - u) * yellow + u * green
+        u_mix = s / 0.5
+        out = (1.0 - u_mix) * yellow + u_mix * green
     else:
-        u = (s - 0.5) / 0.5
-        out = (1.0 - u) * green + u * cyan
+        u_mix = (s - 0.5) / 0.5
+        out = (1.0 - u_mix) * green + u_mix * cyan
     if color_space == "rec2020":
         out = out * np.array([0.92, 1.04, 0.96], dtype=np.float64)
     return out / max(float(out.max()), 1e-6)
@@ -278,15 +363,46 @@ def launch_viewer(
     subsample: int = 6,
     width_desat: float = 0.35,
     color_space: str = "srgb",
+    max_union_dim: int = 8192,
 ) -> None:
+    loaded: list[tuple[str, np.ndarray, WCS | None]] = []
+    for band in BAND_SPECS:
+        path = masters_dir / f"roman_{band}_master.fits"
+        if path.exists():
+            with fits.open(path, memmap=False) as hdul:
+                hdr = hdul[0].header
+                raw_data = np.asarray(hdul[0].data, dtype=np.float32)
+            loaded.append((band, raw_data, _extract_celestial_wcs(hdr)))
+
+    if not loaded:
+        raise FileNotFoundError(f"No roman_<BAND>_master.fits files found in {masters_dir}")
+
+    union_wcs, union_shape = build_bands_union_wcs(loaded, max_union_dim=max_union_dim)
+
     raw_bands: dict[str, np.ndarray] = {}
     valid_footprints: list[np.ndarray] = []
     scales: dict[str, float] = {}
 
-    for band in BAND_SPECS:
-        path = masters_dir / f"roman_{band}_master.fits"
-        if path.exists():
-            raw_data = np.asarray(fits.getdata(path), dtype=np.float32)
+    if union_wcs is not None and union_shape is not None:
+        print(f"[union] reprojecting {len(loaded)} band(s) onto union canvas {union_shape}")
+        ref_shape = union_shape
+        for band, raw_data, wcs in loaded:
+            if wcs is None:
+                print(f"  [WARN] {band}: missing WCS; skipping union reproject.")
+                continue
+            proj, footprint = reproject_interp((raw_data, wcs), union_wcs, shape_out=union_shape)
+            proj = np.asarray(proj, dtype=np.float32)
+            fp = np.isfinite(proj) & (footprint > 0.0) & (proj != 0.0)
+            valid_footprints.append(fp)
+            arr = heal_and_bg(proj)
+            raw_bands[band] = arr
+            scales[band] = compute_scale(arr)
+    else:
+        ref_shape = loaded[0][1].shape
+        for band, raw_data, _ in loaded:
+            if raw_data.shape != ref_shape:
+                print(f"  [WARN] {band}: no WCS and shape {raw_data.shape} != {ref_shape}; skipping.")
+                continue
             valid_footprints.append(np.isfinite(raw_data) & (raw_data != 0.0))
             arr = heal_and_bg(raw_data)
             raw_bands[band] = arr
@@ -294,12 +410,12 @@ def launch_viewer(
 
     present = [b for b in BAND_SPECS if b in raw_bands]
     if not present:
-        raise FileNotFoundError(f"No roman_<BAND>_master.fits files found in {masters_dir}")
+        raise RuntimeError("No bands could be aligned onto a common canvas.")
 
     combined_valid = (
         np.logical_or.reduce(valid_footprints)
         if valid_footprints
-        else np.ones_like(next(iter(raw_bands.values())), dtype=bool)
+        else np.ones(ref_shape, dtype=bool)
     )
     preview_bands = {b: raw_bands[b][::subsample, ::subsample] for b in present}
     preview_valid = combined_valid[::subsample, ::subsample]
@@ -631,11 +747,19 @@ def main() -> None:
     parser.add_argument("--subsample", type=int, default=6, help="Preview stride for interactive dragging")
     parser.add_argument("--width-desat", type=float, default=0.35, help="Bandwidth desaturation factor")
     parser.add_argument("--color-space", type=str, default="srgb", choices=COLOR_SPACES, help="Output RGB primaries")
+    parser.add_argument("--max-union-dim", type=int, default=8192, help="Max width/height for union WCS canvas")
     parser.add_argument("--no-gui", action="store_true", help="Disable folder picker popups")
     args = parser.parse_args()
 
     masters_dir, out_dir = resolve_viewer_dirs(args.masters_dir, args.out_dir, use_gui=not args.no_gui)
-    launch_viewer(masters_dir, out_dir, args.subsample, args.width_desat, args.color_space)
+    launch_viewer(
+        masters_dir,
+        out_dir,
+        args.subsample,
+        args.width_desat,
+        args.color_space,
+        args.max_union_dim,
+    )
 
 
 if __name__ == "__main__":
