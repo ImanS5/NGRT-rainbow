@@ -21,6 +21,7 @@ BAND_SPECS = {
 }
 
 STRETCH_MODES = ("linear", "asinh", "mtf", "ghs", "log")
+COLOR_SPACES = ("srgb", "display_p3", "rec2020")
 
 DARK_THEME = {
     "bg": "#0e1116",
@@ -32,12 +33,24 @@ DARK_THEME = {
     "btn_hover": "#232b36",
 }
 
-# CIE 1931 (2-deg) XYZ -> linear sRGB (IEC 61966-2-1 D65)
-XYZ_TO_SRGB_LINEAR = np.array([
-    [3.2404542, -1.5371385, -0.4985314],
-    [-0.9692660, 1.8760108, 0.0415560],
-    [0.0556434, -0.2040259, 1.0572252],
-], dtype=np.float64)
+# Approximate CIE 1931 XYZ (D65) -> linear RGB matrices for selectable target spaces
+XYZ_TO_RGB_MATRICES: dict[str, np.ndarray] = {
+    "srgb": np.array([
+        [3.2404542, -1.5371385, -0.4985314],
+        [-0.9692660, 1.8760108, 0.0415560],
+        [0.0556434, -0.2040259, 1.0572252],
+    ], dtype=np.float64),
+    "display_p3": np.array([
+        [2.4934969, -0.9313836, -0.4027108],
+        [-0.8294890, 1.7626641, 0.0236247],
+        [0.0358458, -0.0761724, 0.9568845],
+    ], dtype=np.float64),
+    "rec2020": np.array([
+        [1.7166512, -0.3556708, -0.2533663],
+        [-0.6666844, 1.6164812, 0.0157685],
+        [0.0176399, -0.0427706, 0.9421031],
+    ], dtype=np.float64),
+}
 
 
 def next_available_path(directory: Path, stem: str, ext: str) -> Path:
@@ -118,47 +131,41 @@ def compute_scale(arr: np.ndarray) -> float:
         return 1.0
     med = np.median(finite)
     mad = np.median(np.abs(finite - med))
-    return float(max(1.4826 * mad * 4.0, 1e-3))
+    p99 = np.percentile(finite, 99.0)
+    return float(max(1.4826 * mad * 4.0, p99 * 0.05, 1e-3))
 
 
-def cie_wave_rgb(lam_um: float, width_um: float, width_desat: float = 0.35) -> np.ndarray:
+def cie_band_rgb(
+    lam_um: float,
+    width_um: float,
+    color_space: str = "srgb",
+    width_desat: float = 0.35,
+) -> np.ndarray:
     """
-    Approximate CIE 1931 XYZ mapping for optical/NIR bands, then project to
-    linear sRGB with a gentle purple-line anchor at the short-wavelength end
-    so extreme red+NIR vs blue-edge bands can retain chroma.
+    False-color chromaticity mapping for Roman WFI bands: anchors short-wave
+    optical bands toward blue/violet, spreads NIR bands across cyan/green/amber/
+    red-magenta instead of piling all IR bands onto the R channel, then converts
+    through the selected CIE XYZ -> linear RGB matrix.
     """
-    nm = lam_um * 1000.0
-    # Wyman/Sloan-style Gaussian approximation to CIE 1931 2-deg color matching functions
-    x_bar = (
-        1.056 * np.exp(-0.5 * ((nm - 599.8) / 37.9) ** 2)
-        + 0.362 * np.exp(-0.5 * ((nm - 442.0) / 16.0) ** 2)
-        - 0.065 * np.exp(-0.5 * ((nm - 501.1) / 20.4) ** 2)
-    )
-    y_bar = (
-        0.821 * np.exp(-0.5 * ((nm - 568.8) / 46.9) ** 2)
-        + 0.286 * np.exp(-0.5 * ((nm - 530.9) / 61.1) ** 2)
-    )
-    z_bar = (
-        1.217 * np.exp(-0.5 * ((nm - 437.0) / 11.8) ** 2)
-        + 0.681 * np.exp(-0.5 * ((nm - 459.0) / 26.0) ** 2)
-    )
-    # Shift NIR bands smoothly into the CIE red/violet ends for false-color WFI mapping
-    if nm > 700.0:
-        t_nir = np.clip((nm - 700.0) / (2130.0 - 700.0), 0.0, 1.0)
-        x_bar = 0.55 * (1.0 - t_nir) + 0.85 * t_nir
-        y_bar = 0.12 * (1.0 - t_nir) + 0.05 * t_nir
-        z_bar = 0.02 * (1.0 - t_nir) + 0.28 * t_nir
+    t = float(np.clip((lam_um - 0.62) / (2.13 - 0.62), 0.0, 1.0))
+    # CIE-inspired hue trajectory across chromaticity (blue-violet -> cyan -> green -> amber -> magenta-red)
+    x_cie = 0.16 + 0.54 * (t ** 1.15)
+    y_cie = 0.08 + 0.62 * np.exp(-0.5 * ((t - 0.42) / 0.24) ** 2) + 0.20 * (t ** 2)
+    y_safe = max(y_cie, 1e-4)
+    xyz = np.array([x_cie / y_safe, 1.0, (1.0 - x_cie - y_cie) / y_safe], dtype=np.float64)
 
-    xyz = np.array([x_bar, y_bar, z_bar], dtype=np.float64)
-    rgb = XYZ_TO_SRGB_LINEAR @ xyz
-    rgb = np.maximum(rgb, 0.0)
+    mat = XYZ_TO_RGB_MATRICES.get(color_space, XYZ_TO_RGB_MATRICES["srgb"])
+    rgb = np.maximum(mat @ xyz, 0.0)
+    # Balance per-channel peak so IR-heavy subsets don't collapse to pure red
+    rgb /= max(float(rgb.sum()) / 1.4, 1e-6)
+    rgb = np.clip(rgb, 0.0, 1.5)
     rgb /= max(float(rgb.max()), 1e-6)
 
     bw = float(np.clip((width_um - 0.30) / 0.90, 0.0, 1.0)) * width_desat
     return (1.0 - bw) * rgb + bw * np.ones(3, dtype=np.float64)
 
 
-def f146_shelf_rgb(shelf: float) -> np.ndarray:
+def f146_shelf_rgb(shelf: float, color_space: str = "srgb") -> np.ndarray:
     s = float(np.clip(shelf, 0.0, 1.0))
     yellow = np.array([1.00, 0.85, 0.12], dtype=np.float64)
     green = np.array([0.18, 1.00, 0.32], dtype=np.float64)
@@ -169,6 +176,8 @@ def f146_shelf_rgb(shelf: float) -> np.ndarray:
     else:
         u = (s - 0.5) / 0.5
         out = (1.0 - u) * green + u * cyan
+    if color_space == "rec2020":
+        out = out * np.array([0.92, 1.04, 0.96], dtype=np.float64)
     return out / max(float(out.max()), 1e-6)
 
 
@@ -188,22 +197,26 @@ def stretch_band(
         gamma = float(np.clip(3.0 / max(soft, 0.2), 0.30, 3.0))
         y = np.power(x, gamma)
     elif mode == "asinh":
-        k = max(float(soft), 0.1)
-        y = np.arcsinh(x * k) / np.arcsinh(k)
+        # Compress high-dynamic-range inputs softly before the asinh knee
+        xn = x / (1.0 + 0.15 * x)
+        k = max(float(soft), 0.2)
+        y = np.arcsinh(xn * k) / np.arcsinh(k)
     elif mode == "log":
-        k = max(float(soft), 0.1)
-        y = np.log1p(x * k) / np.log1p(k)
+        xn = x / (1.0 + 0.15 * x)
+        k = max(float(soft), 0.2)
+        y = np.log1p(xn * k) / np.log1p(k)
     elif mode == "mtf":
         m = float(np.clip(midtone, 0.02, 0.98))
-        xn = x / (x + 4.0)
+        xn = x / (x + 25.0)
         num = (m - 1.0) * xn
         den = (2.0 * m - 1.0) * xn - m
         safe_den = np.where(np.abs(den) < 1e-9, 1e-9, den)
         y = np.clip(num / safe_den, 0.0, 1.5)
     elif mode == "ghs":
         b = max(float(ghs_b), 0.1)
-        sp = float(np.clip(soft / 6.0, 0.1, 2.5))
-        y = np.log1p(b * x) / np.maximum(np.log1p(b * (x + sp)), 1e-6)
+        sp = float(np.clip(soft / 4.0, 0.25, 3.0))
+        xn = x / (1.0 + 0.1 * x)
+        y = np.log1p(b * xn) / np.maximum(np.log1p(b * (xn + sp)), 1e-6)
     else:
         raise ValueError(f"Unknown stretch mode: {mode}")
 
@@ -256,6 +269,7 @@ def launch_viewer(
     out_dir: Path,
     subsample: int = 6,
     width_desat: float = 0.35,
+    color_space: str = "srgb",
 ) -> None:
     raw_bands: dict[str, np.ndarray] = {}
     scales: dict[str, float] = {}
@@ -272,14 +286,24 @@ def launch_viewer(
         raise FileNotFoundError(f"No roman_<BAND>_master.fits files found in {masters_dir}")
 
     preview_bands = {b: raw_bands[b][::subsample, ::subsample] for b in present}
-    base_colors = {
-        b: cie_wave_rgb(BAND_SPECS[b]["lam"], BAND_SPECS[b]["width"], width_desat=width_desat)
-        for b in present
-    }
+    active_space = {"name": color_space if color_space in COLOR_SPACES else "srgb"}
 
+    def build_colors(space_name: str) -> dict[str, np.ndarray]:
+        return {
+            b: cie_band_rgb(
+                BAND_SPECS[b]["lam"],
+                BAND_SPECS[b]["width"],
+                color_space=space_name,
+                width_desat=width_desat,
+            )
+            for b in present
+        }
+
+    base_colors = build_colors(active_space["name"])
     auto_norm = {"active": True}
     soft_roll = {"active": True}
     locked_denom = {"value": None}
+    last_mode = {"name": "linear"}
 
     def compose_raw_rgb(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix):
         stretched = {
@@ -300,7 +324,7 @@ def launch_viewer(
         luma_acc = np.zeros((h, w), dtype=np.float64)
         luma_w = 0.0
 
-        shelf_col = f146_shelf_rgb(shelf)
+        shelf_col = f146_shelf_rgb(shelf, active_space["name"])
         for b, img in stretched.items():
             g = max(params[b][0], 0.0)
             c = base_colors[b].copy()
@@ -311,7 +335,6 @@ def launch_viewer(
                 luma_acc += img
                 luma_w += max(g, 1e-6)
 
-        # Keep chroma ratios intact; apply F146 luminance blend without collapsing R+B hues
         if luma_w > 0.0 and f146_luma > 0.0:
             luma = luma_acc / luma_w
             rgb_luma = np.maximum(rgb.max(axis=-1), 1e-6)
@@ -326,6 +349,9 @@ def launch_viewer(
         return max(float(np.percentile(ref, norm_pct)), 1e-6)
 
     def finalize_frame(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix, norm_pct, ev):
+        if mode != last_mode["name"]:
+            last_mode["name"] = mode
+            locked_denom["value"] = None
         rgb = compose_raw_rgb(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix)
         if auto_norm["active"] or locked_denom["value"] is None:
             locked_denom["value"] = compute_denom(rgb, norm_pct)
@@ -349,12 +375,15 @@ def launch_viewer(
     ax.axis("off")
 
     ctrl_x = 0.63
-    rax = fig.add_axes([ctrl_x, 0.80, 0.14, 0.16])
+    rax = fig.add_axes([ctrl_x, 0.80, 0.10, 0.16])
     radio_mode = RadioButtons(rax, STRETCH_MODES, active=0)
 
-    chk_ax = fig.add_axes([ctrl_x + 0.16, 0.84, 0.18, 0.12])
+    cax_space = fig.add_axes([ctrl_x + 0.11, 0.85, 0.10, 0.11])
+    radio_space = RadioButtons(cax_space, COLOR_SPACES, active=COLOR_SPACES.index(active_space["name"]))
+
+    chk_ax = fig.add_axes([ctrl_x + 0.22, 0.85, 0.13, 0.11])
     checks = CheckButtons(chk_ax, ["Auto Norm", "Soft Roll"], [True, True])
-    mode_badge = fig.text(ctrl_x + 0.16, 0.805, "mode: linear + roll", color=DARK_THEME["accent"], fontsize=9)
+    mode_badge = fig.text(ctrl_x + 0.11, 0.805, f"mode: linear + roll ({active_space['name']})", color=DARK_THEME["accent"], fontsize=9)
 
     sliders = {}
     slider_steps: dict[Slider, float] = {}
@@ -406,7 +435,7 @@ def launch_viewer(
         tags = [f"mode: {mode}"]
         if soft_roll["active"]:
             tags.append("roll")
-        mode_badge.set_text(" + ".join(tags))
+        mode_badge.set_text(f"{' + '.join(tags)} ({active_space['name']})")
         for _, _, ss in sliders.values():
             ss.label.set_color(DARK_THEME["text"])
         s_mid.label.set_color(DARK_THEME["accent"] if mode == "mtf" else DARK_THEME["muted"])
@@ -435,6 +464,13 @@ def launch_viewer(
     def schedule_update(_=None):
         timer.stop()
         timer.start()
+
+    def on_space_change(label):
+        nonlocal base_colors
+        active_space["name"] = label
+        base_colors = build_colors(label)
+        locked_denom["value"] = None
+        schedule_update()
 
     for sg, sl, ss in sliders.values():
         sg.on_changed(schedule_update)
@@ -465,6 +501,7 @@ def launch_viewer(
 
     checks.on_clicked(on_check)
     radio_mode.on_clicked(schedule_update)
+    radio_space.on_clicked(on_space_change)
 
     def on_renorm(_event):
         locked_denom["value"] = None
@@ -506,14 +543,14 @@ def launch_viewer(
         else:
             full = np.clip(scaled, 0.0, 2.0).astype(np.float32)
 
-        tif_path = next_available_path(out_dir, f"roman_wfi_{mode}_f32", ".tif")
+        tif_path = next_available_path(out_dir, f"roman_wfi_{mode}_{active_space['name']}_f32", ".tif")
         meta_path = tif_path.with_suffix(".json")
         try:
             import tifffile
             tifffile.imwrite(tif_path, full)
             meta = {
                 "mode": mode,
-                "color_space": "cie1931_approx_linear_srgb",
+                "color_space": active_space["name"],
                 "soft_roll": soft_roll["active"],
                 "auto_norm": auto_norm["active"],
                 "ev": float(s_ev.val),
@@ -542,7 +579,7 @@ def launch_viewer(
         ax,
         {
             "sliders": all_sliders,
-            "radios": [radio_mode],
+            "radios": [radio_mode, radio_space],
             "checks": [checks],
             "buttons": [btn_lock, btn_reset, btn_exp],
         },
@@ -557,11 +594,12 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=None, help="Output directory for exported TIFFs")
     parser.add_argument("--subsample", type=int, default=6, help="Preview stride for interactive dragging")
     parser.add_argument("--width-desat", type=float, default=0.35, help="Bandwidth desaturation factor")
+    parser.add_argument("--color-space", type=str, default="srgb", choices=COLOR_SPACES, help="Output RGB primaries")
     parser.add_argument("--no-gui", action="store_true", help="Disable folder picker popups")
     args = parser.parse_args()
 
     masters_dir, out_dir = resolve_viewer_dirs(args.masters_dir, args.out_dir, use_gui=not args.no_gui)
-    launch_viewer(masters_dir, out_dir, args.subsample, args.width_desat)
+    launch_viewer(masters_dir, out_dir, args.subsample, args.width_desat, args.color_space)
 
 
 if __name__ == "__main__":
