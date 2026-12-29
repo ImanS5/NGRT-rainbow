@@ -32,6 +32,13 @@ DARK_THEME = {
     "btn_hover": "#232b36",
 }
 
+# CIE 1931 (2-deg) XYZ -> linear sRGB (IEC 61966-2-1 D65)
+XYZ_TO_SRGB_LINEAR = np.array([
+    [3.2404542, -1.5371385, -0.4985314],
+    [-0.9692660, 1.8760108, 0.0415560],
+    [0.0556434, -0.2040259, 1.0572252],
+], dtype=np.float64)
+
 
 def next_available_path(directory: Path, stem: str, ext: str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
@@ -114,16 +121,41 @@ def compute_scale(arr: np.ndarray) -> float:
     return float(max(1.4826 * mad * 4.0, 1e-3))
 
 
-def wave_rgb(lam: float, width: float, width_desat: float = 0.35) -> np.ndarray:
-    t = np.clip((lam - 0.62) / (2.13 - 0.62), 0.0, 1.0)
-    rgb = np.array([
-        np.exp(-0.5 * ((t - 0.92) / 0.28) ** 2),
-        np.exp(-0.5 * ((t - 0.52) / 0.26) ** 2),
-        np.exp(-0.5 * ((t - 0.10) / 0.26) ** 2),
-    ], dtype=np.float64)
-    rgb /= max(rgb.max(), 1e-6)
-    bw = np.clip((width - 0.30) / 0.90, 0.0, 1.0) * width_desat
-    return (1.0 - bw) * rgb + bw * np.ones(3)
+def cie_wave_rgb(lam_um: float, width_um: float, width_desat: float = 0.35) -> np.ndarray:
+    """
+    Approximate CIE 1931 XYZ mapping for optical/NIR bands, then project to
+    linear sRGB with a gentle purple-line anchor at the short-wavelength end
+    so extreme red+NIR vs blue-edge bands can retain chroma.
+    """
+    nm = lam_um * 1000.0
+    # Wyman/Sloan-style Gaussian approximation to CIE 1931 2-deg color matching functions
+    x_bar = (
+        1.056 * np.exp(-0.5 * ((nm - 599.8) / 37.9) ** 2)
+        + 0.362 * np.exp(-0.5 * ((nm - 442.0) / 16.0) ** 2)
+        - 0.065 * np.exp(-0.5 * ((nm - 501.1) / 20.4) ** 2)
+    )
+    y_bar = (
+        0.821 * np.exp(-0.5 * ((nm - 568.8) / 46.9) ** 2)
+        + 0.286 * np.exp(-0.5 * ((nm - 530.9) / 61.1) ** 2)
+    )
+    z_bar = (
+        1.217 * np.exp(-0.5 * ((nm - 437.0) / 11.8) ** 2)
+        + 0.681 * np.exp(-0.5 * ((nm - 459.0) / 26.0) ** 2)
+    )
+    # Shift NIR bands smoothly into the CIE red/violet ends for false-color WFI mapping
+    if nm > 700.0:
+        t_nir = np.clip((nm - 700.0) / (2130.0 - 700.0), 0.0, 1.0)
+        x_bar = 0.55 * (1.0 - t_nir) + 0.85 * t_nir
+        y_bar = 0.12 * (1.0 - t_nir) + 0.05 * t_nir
+        z_bar = 0.02 * (1.0 - t_nir) + 0.28 * t_nir
+
+    xyz = np.array([x_bar, y_bar, z_bar], dtype=np.float64)
+    rgb = XYZ_TO_SRGB_LINEAR @ xyz
+    rgb = np.maximum(rgb, 0.0)
+    rgb /= max(float(rgb.max()), 1e-6)
+
+    bw = float(np.clip((width_um - 0.30) / 0.90, 0.0, 1.0)) * width_desat
+    return (1.0 - bw) * rgb + bw * np.ones(3, dtype=np.float64)
 
 
 def f146_shelf_rgb(shelf: float) -> np.ndarray:
@@ -137,7 +169,7 @@ def f146_shelf_rgb(shelf: float) -> np.ndarray:
     else:
         u = (s - 0.5) / 0.5
         out = (1.0 - u) * green + u * cyan
-    return out / max(out.max(), 1e-6)
+    return out / max(float(out.max()), 1e-6)
 
 
 def stretch_band(
@@ -241,7 +273,7 @@ def launch_viewer(
 
     preview_bands = {b: raw_bands[b][::subsample, ::subsample] for b in present}
     base_colors = {
-        b: wave_rgb(BAND_SPECS[b]["lam"], BAND_SPECS[b]["width"], width_desat=width_desat)
+        b: cie_wave_rgb(BAND_SPECS[b]["lam"], BAND_SPECS[b]["width"], width_desat=width_desat)
         for b in present
     }
 
@@ -249,7 +281,7 @@ def launch_viewer(
     soft_roll = {"active": True}
     locked_denom = {"value": None}
 
-    def compose_raw_rgb(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix, magenta_mix):
+    def compose_raw_rgb(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix):
         stretched = {
             b: stretch_band(
                 arr,
@@ -265,30 +297,26 @@ def launch_viewer(
 
         h, w = next(iter(stretched.values())).shape
         rgb = np.zeros((h, w, 3), dtype=np.float64)
-        color_norm = np.zeros(3, dtype=np.float64)
         luma_acc = np.zeros((h, w), dtype=np.float64)
         luma_w = 0.0
 
         shelf_col = f146_shelf_rgb(shelf)
-        magenta_vec = np.array([1.0, 0.0, 1.0], dtype=np.float64)
         for b, img in stretched.items():
             g = max(params[b][0], 0.0)
             c = base_colors[b].copy()
             if b == "F146":
                 c = (1.0 - shelf_mix) * c + shelf_mix * shelf_col
-            elif magenta_mix > 0.0 and BAND_SPECS[b]["lam"] in (0.62, 2.13):
-                c = (1.0 - magenta_mix) * c + magenta_mix * magenta_vec
-            c *= g
             rgb += img[..., None] * c[None, None, :]
-            color_norm += c
             if BAND_SPECS[b]["role"] == "tinted_luma":
                 luma_acc += img
                 luma_w += max(g, 1e-6)
 
-        rgb /= np.maximum(color_norm[None, None, :], 1e-6)
+        # Keep chroma ratios intact; apply F146 luminance blend without collapsing R+B hues
         if luma_w > 0.0 and f146_luma > 0.0:
             luma = luma_acc / luma_w
-            rgb = (1.0 - f146_luma) * rgb + f146_luma * luma[..., None]
+            rgb_luma = np.maximum(rgb.max(axis=-1), 1e-6)
+            target_luma = (1.0 - f146_luma) * rgb_luma + f146_luma * luma
+            rgb *= (target_luma / rgb_luma)[..., None]
         return rgb
 
     def compute_denom(rgb, norm_pct):
@@ -297,8 +325,8 @@ def launch_viewer(
         ref = luma[active] if np.any(active) else luma.ravel()
         return max(float(np.percentile(ref, norm_pct)), 1e-6)
 
-    def finalize_frame(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix, magenta_mix, norm_pct, ev):
-        rgb = compose_raw_rgb(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix, magenta_mix)
+    def finalize_frame(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix, norm_pct, ev):
+        rgb = compose_raw_rgb(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix)
         if auto_norm["active"] or locked_denom["value"] is None:
             locked_denom["value"] = compute_denom(rgb, norm_pct)
         scaled = (rgb / locked_denom["value"]) * (2.0 ** ev)
@@ -315,7 +343,7 @@ def launch_viewer(
         for b in present
     }
     frame0 = finalize_frame(
-        preview_bands, init_params, "linear", 0.25, 1.5, 0.25, 0.5, 0.65, 0.0, 99.95, 0.0
+        preview_bands, init_params, "linear", 0.25, 1.5, 0.25, 0.5, 0.65, 99.95, 0.0
     )
     artist = ax.imshow(np.clip(frame0, 0.0, 1.0), aspect="equal")
     ax.axis("off")
@@ -329,6 +357,7 @@ def launch_viewer(
     mode_badge = fig.text(ctrl_x + 0.16, 0.805, "mode: linear + roll", color=DARK_THEME["accent"], fontsize=9)
 
     sliders = {}
+    slider_steps: dict[Slider, float] = {}
     row_h = 0.026
     gap = 0.008
     top_y = 0.74
@@ -339,16 +368,29 @@ def launch_viewer(
         sl = Slider(fig.add_axes([ctrl_x + 0.19, y, 0.07, row_h]), "lift", -1.0, 3.0, valinit=spec["lift"], valfmt="%.3f")
         ss = Slider(fig.add_axes([ctrl_x + 0.29, y, 0.065, row_h]), "crv", 0.2, 12.0, valinit=spec["soft"], valfmt="%.3f")
         sliders[b] = (sg, sl, ss)
+        slider_steps[sg] = 0.025
+        slider_steps[sl] = 0.025
+        slider_steps[ss] = 0.05
 
     base_y = 0.26
     s_shelf = Slider(fig.add_axes([ctrl_x + 0.09, base_y, 0.26, row_h]), "F146 shelf", 0.0, 1.0, valinit=0.5)
-    s_smix = Slider(fig.add_axes([ctrl_x + 0.09, base_y - 0.036, 0.12, row_h]), "shelf mix", 0.0, 1.0, valinit=0.65)
-    s_mag = Slider(fig.add_axes([ctrl_x + 0.25, base_y - 0.036, 0.10, row_h]), "R+B mag", 0.0, 1.0, valinit=0.0)
+    s_smix = Slider(fig.add_axes([ctrl_x + 0.09, base_y - 0.036, 0.26, row_h]), "shelf mix", 0.0, 1.0, valinit=0.65)
     s_luma = Slider(fig.add_axes([ctrl_x + 0.09, base_y - 0.072, 0.26, row_h]), "F146 luma", 0.0, 0.8, valinit=0.25)
     s_ev = Slider(fig.add_axes([ctrl_x + 0.09, base_y - 0.108, 0.11, row_h]), "EV", -3.0, 3.0, valinit=0.0)
     s_norm = Slider(fig.add_axes([ctrl_x + 0.245, base_y - 0.108, 0.105, row_h]), "norm%", 98.0, 99.99, valinit=99.95)
     s_mid = Slider(fig.add_axes([ctrl_x + 0.09, base_y - 0.144, 0.11, row_h]), "MTF mid", 0.02, 0.90, valinit=0.25)
     s_ghs = Slider(fig.add_axes([ctrl_x + 0.245, base_y - 0.144, 0.105, row_h]), "GHS b", 0.1, 8.0, valinit=1.5)
+
+    for sl, step in (
+        (s_shelf, 0.02),
+        (s_smix, 0.02),
+        (s_luma, 0.02),
+        (s_ev, 0.05),
+        (s_norm, 0.01),
+        (s_mid, 0.01),
+        (s_ghs, 0.05),
+    ):
+        slider_steps[sl] = step
 
     btn_lock = Button(fig.add_axes([ctrl_x, 0.025, 0.10, 0.042]), "Re-Norm")
     btn_reset = Button(fig.add_axes([ctrl_x + 0.12, 0.025, 0.10, 0.042]), "Reset")
@@ -382,7 +424,6 @@ def launch_viewer(
             s_luma.val,
             s_shelf.val,
             s_smix.val,
-            s_mag.val,
             s_norm.val,
             s_ev.val,
         )
@@ -399,8 +440,21 @@ def launch_viewer(
         sg.on_changed(schedule_update)
         sl.on_changed(schedule_update)
         ss.on_changed(schedule_update)
-    for sl in (s_shelf, s_smix, s_mag, s_luma, s_ev, s_norm, s_mid, s_ghs):
+    for sl in (s_shelf, s_smix, s_luma, s_ev, s_norm, s_mid, s_ghs):
         sl.on_changed(schedule_update)
+
+    ax_to_slider = {sl.ax: sl for sl in slider_steps}
+
+    def on_scroll(event):
+        sl = ax_to_slider.get(event.inaxes)
+        if sl is None:
+            return
+        direction = 1.0 if getattr(event, "step", 0.0) > 0 or event.button == "up" else -1.0
+        step = slider_steps[sl] * (0.2 if event.key == "shift" else 1.0)
+        new_val = float(np.clip(sl.val + direction * step, sl.valmin, sl.valmax))
+        sl.set_val(new_val)
+
+    fig.canvas.mpl_connect("scroll_event", on_scroll)
 
     def on_check(label):
         if label == "Auto Norm":
@@ -424,7 +478,6 @@ def launch_viewer(
             sliders[b][2].set_val(spec["soft"])
         s_shelf.set_val(0.5)
         s_smix.set_val(0.65)
-        s_mag.set_val(0.0)
         s_luma.set_val(0.25)
         s_ev.set_val(0.0)
         s_norm.set_val(99.95)
@@ -445,7 +498,6 @@ def launch_viewer(
             s_luma.val,
             s_shelf.val,
             s_smix.val,
-            s_mag.val,
         )
         denom = locked_denom["value"] or compute_denom(rgb, s_norm.val)
         scaled = (rgb / denom) * (2.0 ** s_ev.val)
@@ -461,6 +513,7 @@ def launch_viewer(
             tifffile.imwrite(tif_path, full)
             meta = {
                 "mode": mode,
+                "color_space": "cie1931_approx_linear_srgb",
                 "soft_roll": soft_roll["active"],
                 "auto_norm": auto_norm["active"],
                 "ev": float(s_ev.val),
@@ -468,7 +521,6 @@ def launch_viewer(
                 "f146_luma": float(s_luma.val),
                 "f146_shelf": float(s_shelf.val),
                 "shelf_mix": float(s_smix.val),
-                "magenta_mix": float(s_mag.val),
                 "mtf_mid": float(s_mid.val),
                 "ghs_b": float(s_ghs.val),
                 "bands": {b: {"gain": params[b][0], "lift": params[b][1], "curve": params[b][2]} for b in present},
@@ -482,7 +534,7 @@ def launch_viewer(
     btn_reset.on_clicked(on_reset)
     btn_exp.on_clicked(on_export)
 
-    all_sliders = [s_shelf, s_smix, s_mag, s_luma, s_ev, s_norm, s_mid, s_ghs]
+    all_sliders = [s_shelf, s_smix, s_luma, s_ev, s_norm, s_mid, s_ghs]
     for sg, sl, ss in sliders.values():
         all_sliders.extend([sg, sl, ss])
     apply_dark_theme(
