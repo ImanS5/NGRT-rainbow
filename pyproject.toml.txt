@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "roman-wfi-builder"
+version = "0.1.0"
+description = "Interactive dark-mode multi-band viewer and master builder for Roman WFI data"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "asdf",
+    "astropy",
+    "matplotlib",
+    "numpy",
+    "scipy",
+    "tifffile",
+]
+
+[project.scripts]
+roman-wfi = "roman_wfi_builder.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

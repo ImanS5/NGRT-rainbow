@@ -1,0 +1,44 @@
+{
+    "asn_type": "image",
+    "asn_rule": "DMS_ELPP_Base",
+    "code_version": "1.2.0",
+    "degraded_status": "No known degraded exposures in association.",
+    "program": "01083",
+    "data_release_id": "p",
+    "version_id": null,
+    "target": "083m06x40y57",
+    "constraints": "No constraints",
+    "asn_id": "a3001",
+    "asn_pool": "none",
+    "skycell_wcs_info": {
+        "name": "083m06x40y57",
+        "pixel_scale": 1.5277777777777777e-05,
+        "ra_projection_center": 83.07692307692308,
+        "dec_projection_center": -5.886842138707735,
+        "x0_projection": 50499.5,
+        "y0_projection": -31100.5,
+        "ra_center": 83.81342325253432,
+        "dec_center": -5.373081198855257,
+        "nx": 5000,
+        "ny": 5000,
+        "orientat": -0.7365002036094666,
+        "orientat_projection_center": 0.0,
+        "vparity": -1,
+        "skycells_ref_file": "roman_wfi_skycells_0002.asdf"
+    },
+    "products": [
+        {
+            "name": "r01083_p_v03005001003007_083m06x40y57_f106",
+            "members": [
+                {
+                    "expname": "r0108303005001003007_0001_wfi07_f106_cal.asdf",
+                    "exptype": "science"
+                },
+                {
+                    "expname": "r0108303005001003007_0002_wfi07_f106_cal.asdf",
+                    "exptype": "science"
+                }
+            ]
+        }
+    ]
+}
