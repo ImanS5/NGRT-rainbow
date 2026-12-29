@@ -1,0 +1,705 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NGRT-rainbow — Roman WFI Spectral Art &amp; Pipeline</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    :root {
+      --bg-canvas: #0d1117;
+      --bg-card: #161b22;
+      --bg-subtle: #1c2128;
+      --border: #30363d;
+      --text-main: #e6edf3;
+      --text-muted: #8b949e;
+      --accent: #58a6ff;
+      --accent-subtle: rgba(88, 166, 255, 0.14);
+      --done-fg: #3fb950;
+      --warn-fg: #d29922;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      background-color: var(--bg-canvas);
+      color: var(--text-main);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
+    }
+
+    body {
+      background-color: var(--bg-canvas);
+      color: var(--text-main);
+      margin: 0;
+      overflow-x: hidden;
+    }
+
+    .gh-card {
+      background-color: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+
+    .gh-subtle {
+      background-color: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+
+    .gh-link {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    .gh-link:hover {
+      text-decoration: underline;
+    }
+
+    .gh-btn {
+      background-color: var(--bg-subtle);
+      border: 1px solid var(--border);
+      color: var(--text-main);
+      border-radius: 6px;
+      transition: background-color 0.12s ease, border-color 0.12s ease;
+    }
+
+    .gh-btn:hover {
+      background-color: #262c36;
+      border-color: #8b949e;
+    }
+
+    .gh-btn-active {
+      background-color: var(--accent-subtle);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .gh-pill {
+      display: inline-flex;
+      align-items: center;
+      border: 1px solid var(--border);
+      background-color: var(--bg-canvas);
+      color: var(--text-muted);
+      border-radius: 9999px;
+      padding: 0.125rem 0.5rem;
+      font-size: 0.75rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    code, pre {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+    }
+  </style>
+</head>
+<body class="min-h-screen antialiased">
+  <!-- GitHub-style Top Bar -->
+  <header class="sticky top-0 z-50 border-b border-[#30363d] bg-[#0d1117]/95 backdrop-blur">
+    <div class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+      <div class="flex items-center gap-2 text-sm">
+        <a href="https://github.com/ImanS5" target="_blank" rel="noopener noreferrer" class="gh-link font-normal">ImanS5</a>
+        <span class="text-[#8b949e]">/</span>
+        <a href="#top" class="font-semibold text-[#e6edf3] hover:text-[#58a6ff]">NGRT-rainbow</a>
+        <span class="gh-pill ml-1">Public</span>
+      </div>
+
+      <nav aria-label="Primary navigation" class="flex flex-wrap items-center gap-1.5 text-xs">
+        <a href="#workflow" class="rounded-md px-2.5 py-1.5 text-[#8b949e] hover:bg-[#161b22] hover:text-[#e6edf3]">Workflow</a>
+        <a href="#folder-tree" class="rounded-md px-2.5 py-1.5 text-[#8b949e] hover:bg-[#161b22] hover:text-[#e6edf3]">Folders</a>
+        <a href="#spectral" class="rounded-md px-2.5 py-1.5 text-[#8b949e] hover:bg-[#161b22] hover:text-[#e6edf3]">Spectral Disclaimer</a>
+        <a href="#captures" class="rounded-md px-2.5 py-1.5 text-[#8b949e] hover:bg-[#161b22] hover:text-[#e6edf3]">Captures &amp; Assets</a>
+        <a href="#devlog" class="rounded-md px-2.5 py-1.5 text-[#8b949e] hover:bg-[#161b22] hover:text-[#e6edf3]">Dev Log</a>
+        <a href="#releases" class="rounded-md px-2.5 py-1.5 text-[#8b949e] hover:bg-[#161b22] hover:text-[#e6edf3]">Releases</a>
+        <a href="https://github.com/ImanS5/NGRT-rainbow" target="_blank" rel="noopener noreferrer" class="gh-btn px-2.5 py-1.5 font-medium">
+          Repo ↗
+        </a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top" class="mx-auto max-w-6xl space-y-10 px-4 py-8">
+    <!-- README-style Header Card -->
+    <section class="gh-card p-6">
+      <div class="flex flex-wrap items-start justify-between gap-4 border-b border-[#30363d] pb-4">
+        <div class="space-y-2 max-w-3xl">
+          <h1 class="text-2xl font-semibold tracking-tight text-[#e6edf3] sm:text-3xl">
+            Nancy Grace Roman Telescope Rainbow
+          </h1>
+          <p class="text-sm leading-relaxed text-[#8b949e]">
+            Experimental, mosaic-aware false-color imaging workflow for the Nancy Grace Roman Space Telescope’s Wide Field
+            Instrument (WFI). It turns WFI imaging-filter <code class="text-[#e6edf3]">.asdf</code> products into traceable
+            FITS masters and coverage maps, then maps supported bands into an interactive RGB/tinted-luminance viewer.
+            It is a synthetic visualization—not a direct-color photograph, continuous spectrum, or official NASA/STScI/MAST product.
+          </p>
+        </div>
+        <div class="flex flex-wrap gap-2 text-xs">
+          <span class="gh-pill">Python ≥ 3.10</span>
+          <span class="gh-pill">8 WFI bands</span>
+          <span class="gh-pill">Standalone scripts</span>
+        </div>
+      </div>
+
+      <div class="mt-4 grid gap-3 sm:grid-cols-3 text-xs">
+        <div class="gh-subtle p-3">
+          <div class="font-semibold text-[#e6edf3]">Supported Filters</div>
+          <div class="mt-1 font-mono text-[#8b949e]">F062, F087, F106, F129, F146, F158, F184, F213</div>
+        </div>
+        <div class="gh-subtle p-3">
+          <div class="font-semibold text-[#e6edf3]">Packaging Reality</div>
+          <div class="mt-1 text-[#8b949e]"><code class="text-[#e6edf3]">pyproject.toml.txt</code> is reference only; no <code class="text-[#e6edf3]">roman-wfi</code> CLI yet.</div>
+        </div>
+        <div class="gh-subtle p-3">
+          <div class="font-semibold text-[#e6edf3]">Color Delivery Guardrail</div>
+          <div class="mt-1 text-[#8b949e]">FITS masters are float32; TIFF exports do not embed an ICC profile.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Block 1 & Block 2: Two-Block User Process & File Flow -->
+    <section id="workflow" class="space-y-5">
+      <div class="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h2 class="text-xl font-semibold text-[#e6edf3]">Process Diagram &amp; Two-Block Workflow</h2>
+          <p class="text-sm text-[#8b949e]">
+            Follows the exact logic of <code class="text-[#e6edf3]">NGRT Rainbow User Process diagram.jpg</code> across its two halves.
+          </p>
+        </div>
+        <div class="flex gap-2">
+          <button id="btn-block-top" type="button" class="gh-btn gh-btn-active px-3 py-1.5 text-xs font-medium" onclick="setProcessBlock('top')">
+            Block 1: User Process
+          </button>
+          <button id="btn-block-bottom" type="button" class="gh-btn px-3 py-1.5 text-xs font-medium" onclick="setProcessBlock('bottom')">
+            Block 2: Inputs → Software → Outputs
+          </button>
+        </div>
+      </div>
+
+      <!-- Block 1: Top Half -->
+      <div id="process-block-top" class="gh-card space-y-5 p-5">
+        <div class="grid gap-4 lg:grid-cols-3">
+          <div class="gh-subtle p-4 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold uppercase tracking-wider text-[#58a6ff]">Preparation</span>
+              <span class="gh-pill">MAST</span>
+            </div>
+            <p class="text-xs leading-relaxed text-[#8b949e]">
+              Search for the target by Messier/M-number, NGC/IC, or sky RA/Dec in
+              <a href="https://mast.stsci.edu/search/ui/#/roman_wfi" target="_blank" rel="noopener noreferrer" class="gh-link">MAST Roman WFI Search</a>.
+              Try common name first, then technical name, then RA/Dec. In the MAST results table (see
+              <code class="text-[#e6edf3]">msedge_Clltl53Fpz.jpg</code>), select datasets and open the Download menu
+              (<code class="text-[#e6edf3]">msedge_Iiumd736h5.png</code>) to grab <strong class="text-[#e6edf3]">Quick Download (zip)</strong>
+              or <strong class="text-[#e6edf3]">Recommended Files</strong>.
+            </p>
+          </div>
+
+          <div class="gh-subtle p-4 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold uppercase tracking-wider text-[#58a6ff]">Scope of NGRT Rainbow</span>
+              <span class="gh-pill">3 Scripts</span>
+            </div>
+            <p class="text-xs leading-relaxed text-[#8b949e]">
+              Download and unzip the repository into a Python IDE workspace, and unzip the raw <code class="text-[#e6edf3]">.asdf</code>
+              files into an input folder. Run the scripts in order—each prompts for a folder if omitted:
+              <strong class="text-[#e6edf3]">1.</strong> <code class="text-[#e6edf3]">asdf2fits.py</code>,
+              <strong class="text-[#e6edf3]">2.</strong> <code class="text-[#e6edf3]">check_bad.py</code> (audits FITS masters, not raw ASDFs),
+              <strong class="text-[#e6edf3]">3.</strong> <code class="text-[#e6edf3]">ngrt-wfi-image_builder.py</code>. Use the scroll wheel for fine slider steps.
+            </p>
+          </div>
+
+          <div class="gh-subtle p-4 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold uppercase tracking-wider text-[#58a6ff]">Post-processing</span>
+              <span class="gh-pill">Delivery</span>
+            </div>
+            <p class="text-xs leading-relaxed text-[#8b949e]">
+              <code class="text-[#e6edf3]">ngrt-wfi-image_builder.py</code> exports a tone-mapped float32 RGB TIFF plus a
+              JSON sidecar with the display settings. It does not output a finished social-media JPEG/PNG or embed an ICC
+              profile; pass the export into <a href="https://www.darktable.org/" target="_blank" rel="noopener noreferrer" class="gh-link">Darktable</a>
+              or a similar editor for final grading and shareable export.
+            </p>
+          </div>
+        </div>
+
+        <p class="border-t border-[#30363d] pt-4 text-sm leading-relaxed text-[#8b949e]">
+          <strong class="text-[#e6edf3]">Block 1 Summary:</strong> A user starts outside the repo by locating a target
+          in MAST and downloading a <code class="text-[#e6edf3]">.zip</code> archive of WFI imaging products. Inside the
+          scope of NGRT Rainbow, they unpack the scripts and raw <code class="text-[#e6edf3]">.asdf</code> data, execute
+          <code class="text-[#e6edf3]">asdf2fits.py</code>, <code class="text-[#e6edf3]">check_bad.py</code>, and
+          <code class="text-[#e6edf3]">ngrt-wfi-image_builder.py</code> in sequence, tune sliders (with scroll-wheel precision)
+          until the preview is usable, and export a float32 TIFF + JSON sidecar. Post-processing then takes that
+          display export into Darktable for final touches and JPEG/PNG delivery while keeping FITS masters untouched.
+        </p>
+      </div>
+
+      <!-- Block 2: Bottom Half -->
+      <div id="process-block-bottom" class="gh-card hidden space-y-5 p-5">
+        <div class="overflow-x-auto">
+          <table class="w-full min-w-[680px] border-collapse text-left text-xs">
+            <thead>
+              <tr class="border-b border-[#30363d] text-[#8b949e]">
+                <th class="py-2.5 pr-4 font-semibold">Inputs</th>
+                <th class="py-2.5 px-4 font-semibold">Software</th>
+                <th class="py-2.5 pl-4 font-semibold">Outputs &amp; Guardrails</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-[#30363d]">
+              <tr>
+                <td class="py-3 pr-4 text-[#e6edf3]">Unzipped raw <code class="text-[#58a6ff]">.asdf</code> tiles from Roman WFI</td>
+                <td class="py-3 px-4 font-mono text-[#58a6ff]">asdf2fits.py</td>
+                <td class="py-3 pl-4 text-[#8b949e]">
+                  <code class="text-[#e6edf3]">roman_&lt;BAND&gt;_master.fits</code> &amp; <code class="text-[#e6edf3]">_cov.fits</code> (mosaicked by default when multiple tiles/skycells exist; per-skycell fallback if WCS fails).
+                </td>
+              </tr>
+              <tr>
+                <td class="py-3 pr-4 text-[#e6edf3]">Sorted FITS folder (<code class="text-[#58a6ff]">band_masters/</code>)</td>
+                <td class="py-3 px-4 font-mono text-[#58a6ff]">check_bad.py</td>
+                <td class="py-3 pl-4 text-[#8b949e]">
+                  Diagnostic stdout: shape, <code class="text-[#e6edf3]">NTILES</code>, <code class="text-[#e6edf3]">NSKYS</code>, <code class="text-[#e6edf3]">SKYCELLS</code>, <code class="text-[#e6edf3]">SRCROOT</code>, NaN fraction, <code class="text-[#e6edf3]">&lt; -50</code> fraction, min5.
+                </td>
+              </tr>
+              <tr>
+                <td class="py-3 pr-4 text-[#e6edf3]">Sorted FITS folder (<code class="text-[#58a6ff]">band_masters/</code>)</td>
+                <td class="py-3 px-4 font-mono text-[#58a6ff]">ngrt-wfi-image_builder.py</td>
+                <td class="py-3 pl-4 text-[#8b949e]">
+                  Union-WCS RGB preview, float32 <code class="text-[#e6edf3]">.tif</code> export (no ICC profile), and matching <code class="text-[#e6edf3]">.json</code> sidecar. Fallback per-skycell names are not loaded as masters.
+                </td>
+              </tr>
+              <tr>
+                <td class="py-3 pr-4 text-[#e6edf3]">Resulting <code class="text-[#58a6ff]">.tif</code> (+ <code class="text-[#58a6ff]">.json</code> reference)</td>
+                <td class="py-3 px-4 text-[#e6edf3]">Darktable or similar</td>
+                <td class="py-3 pl-4 text-[#8b949e]">Final shareable <code class="text-[#e6edf3]">.jpg</code> / <code class="text-[#e6edf3]">.png</code> delivery.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p class="border-t border-[#30363d] pt-4 text-sm leading-relaxed text-[#8b949e]">
+          <strong class="text-[#e6edf3]">Block 2 Summary:</strong> The file-format flow is strictly chained by folder
+          handoffs. <code class="text-[#e6edf3]">asdf2fits.py</code> deduplicates <code class="text-[#e6edf3]">.asdf</code>
+          inputs by SHA-256 digest and writes unclipped float32 FITS masters (with overlap background leveling on WCS
+          mosaics). <code class="text-[#e6edf3]">check_bad.py</code> inspects those masters—never the raw ASDFs—before
+          <code class="text-[#e6edf3]">ngrt-wfi-image_builder.py</code> reprojects available band masters onto a shared
+          canvas (capped by <code class="text-[#e6edf3]">--max-union-dim</code>, default 8192) and exports a display TIFF
+          and JSON sidecar for Darktable.
+        </p>
+      </div>
+    </section>
+
+    <!-- Minimal Folder Structure (If You Do Nothing) -->
+    <section id="folder-tree" class="gh-card p-5 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="text-lg font-semibold text-[#e6edf3]">Minimal Folder Structure (If You Do Nothing)</h2>
+        <span class="gh-pill">Default prompts &amp; paths</span>
+      </div>
+      <p class="text-xs leading-relaxed text-[#8b949e] sm:text-sm">
+        If you unzip MAST downloads into <code class="text-[#e6edf3]">D:\Roman\downloads\</code> and accept the scripts’
+        default output conventions (or pass the CLI flags from <code class="text-[#e6edf3]">README.md</code>), your workspace
+        looks like this:
+      </p>
+      <pre class="overflow-x-auto rounded-md border border-[#30363d] bg-[#0d1117] p-4 text-xs leading-relaxed text-[#e6edf3]"><code>Roman\
+├── downloads\                          # Unzipped MAST .asdf files (input to asdf2fits.py)
+│   └── *.asdf
+├── band_masters\                       # Default output of asdf2fits.py (&lt;input&gt;\band_masters)
+│   ├── roman_F062_master.fits          # Unclipped float32 science master (single-frame or WCS mosaic)
+│   ├── roman_F062_cov.fits             # Weight-coverage map
+│   ├── roman_F146_master.fits
+│   ├── roman_F146_cov.fits
+│   └── roman_F213_&lt;SKYCELL&gt;_master.fits # Fallback only if WCS reprojection fails (NOT loaded by viewer)
+└── exports\                            # Default viewer export folder (&lt;masters_dir&gt;.parent if GUI cancelled)
+    ├── roman_wfi_linear_srgb_f32.tif   # Tone-mapped float32 RGB TIFF (no embedded ICC profile)
+    └── roman_wfi_linear_srgb_f32.json  # Sidecar settings (mode, color_space, ev, bands, F146 params)</code></pre>
+    </section>
+
+    <!-- Spectral Mapping Disclaimer & Comparison Chart -->
+    <section id="spectral" class="space-y-4">
+      <div class="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h2 class="text-xl font-semibold text-[#e6edf3]">Spectral Mapping Disclaimer: STScI Curves vs. Current Code</h2>
+          <p class="text-sm text-[#8b949e]">
+            Explicitly separates NASA/STScI WFI optical elements from how <code class="text-[#e6edf3]">ngrt-wfi-image_builder.py</code> assigns RGB today.
+          </p>
+        </div>
+        <div class="flex items-center gap-2 text-xs">
+          <label for="f146-shelf-demo" class="text-[#8b949e]">F146 shelf:</label>
+          <input id="f146-shelf-demo" type="range" min="0" max="1" step="0.02" value="0.5" class="w-24 accent-[#58a6ff]" oninput="drawSpectralComparison()" />
+          <span id="f146-shelf-val" class="w-9 text-right font-mono text-[#e6edf3]">0.50</span>
+        </div>
+      </div>
+
+      <div class="gh-card border-l-4 border-l-[#d29922] p-4 text-xs leading-relaxed text-[#8b949e] sm:text-sm">
+        <strong class="text-[#e6edf3]">Disclaimer:</strong> The official NASA/STScI
+        <a href="https://roman-docs.stsci.edu/roman-instruments/the-wide-field-instrument/observing-with-the-wfi/wfi-optical-elements" target="_blank" rel="noopener noreferrer" class="gh-link">WFI Optical Elements</a>
+        plot (<code class="text-[#e6edf3]">image_1fff16.png</code>) shows effective collecting area (m²) across 0.45–2.75 µm.
+        <strong>The current code does NOT integrate those throughput curves (no <code class="text-[#e6edf3]">synphot</code>).</strong>
+        Instead, <code class="text-[#e6edf3]">ngrt-wfi-image_builder.py</code> hardcodes <code class="text-[#e6edf3]">BAND_SPECS</code>
+        (<code class="text-[#e6edf3]">lam</code>, <code class="text-[#e6edf3]">width</code>, <code class="text-[#e6edf3]">gain</code>,
+        <code class="text-[#e6edf3]">lift</code>, <code class="text-[#e6edf3]">soft</code>, <code class="text-[#e6edf3]">role</code>)
+        and computes <code class="text-[#e6edf3]">spectral_band_rgb()</code> by compressing <code class="text-[#e6edf3]">t</code>
+        across <code class="text-[#e6edf3]">0.62–2.13 µm</code> (shorter = bluer, longer = redder) with bandwidth desaturation.
+        <strong class="text-[#e6edf3]">F146</strong> is the exception: it is treated as <code class="text-[#e6edf3]">tinted_luma</code>
+        and blended with <code class="text-[#e6edf3]">f146_shelf_rgb()</code> (yellow → green → cyan shelf mix).
+      </div>
+
+      <figure class="gh-card p-4">
+        <canvas id="spectral-canvas" height="300" aria-label="Comparison of hardcoded BAND_SPECS centers and widths against WFI wavelength span"></canvas>
+        <figcaption class="mt-3 border-t border-[#30363d] pt-2.5 text-xs text-[#8b949e]">
+          <strong class="text-[#e6edf3]">Client-side comparison chart:</strong> Shows the configured <code class="text-[#e6edf3]">BAND_SPECS</code>
+          centers, widths, and hardcoded RGB/shelf swatches alongside the wide <code class="text-[#e6edf3]">F146</code> region.
+          For exact effective-area curves in m², inspect <code class="text-[#e6edf3]">image_1fff16.png</code> in the captures section below.
+        </figcaption>
+      </figure>
+    </section>
+
+    <!-- Captures, Gallery & /assets/ Management -->
+    <section id="captures" class="space-y-4">
+      <div class="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h2 class="text-xl font-semibold text-[#e6edf3]">Captures &amp; /assets/ Management</h2>
+          <p class="text-sm text-[#8b949e]">
+            Toggle between schematic/placeholder cards (safe before files are copied) and live <code class="text-[#e6edf3]">./assets/</code> paths for GitHub Pages.
+          </p>
+        </div>
+        <div class="flex gap-2">
+          <button id="btn-mode-placeholder" type="button" class="gh-btn gh-btn-active px-3 py-1.5 text-xs font-medium" onclick="setAssetMode('placeholder')">
+            Placeholder / Labels
+          </button>
+          <button id="btn-mode-live" type="button" class="gh-btn px-3 py-1.5 text-xs font-medium" onclick="setAssetMode('live')">
+            Use ./assets/ Paths
+          </button>
+        </div>
+      </div>
+
+      <div id="asset-grid" class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3"></div>
+
+      <div class="gh-card p-4 text-xs leading-relaxed text-[#8b949e]">
+        <strong class="text-[#e6edf3]">Managing Images in <code class="text-[#e6edf3]">./assets/</code> for GitHub Pages:</strong>
+        Place your six images under <code class="text-[#e6edf3]">assets/</code> using exact filenames (or URL-safe equivalents,
+        e.g., <code class="text-[#e6edf3]">assets/image_1fff16.png</code>, <code class="text-[#e6edf3]">assets/python_GzBM2V8Vn2.jpg</code>).
+        Keep <code class="text-[#e6edf3]">.nojekyll</code> at the site root so GitHub Pages serves <code class="text-[#e6edf3]">assets/</code>
+        verbatim. When you switch to <em>Use ./assets/ Paths</em>, each <code class="text-[#e6edf3]">&lt;img&gt;</code> points
+        to <code class="text-[#e6edf3]">./assets/&lt;filename&gt;</code> and automatically falls back to a labeled card if a file hasn’t been committed yet.
+      </div>
+    </section>
+
+    <!-- Known Issue & Guardrails -->
+    <section class="gh-card p-5 space-y-2">
+      <h2 class="text-lg font-semibold text-[#e6edf3]">Known Issue: Mosaic Appearance &amp; Investigation Guardrails</h2>
+      <p class="text-xs leading-relaxed text-[#8b949e] sm:text-sm">
+        Users have observed that crisp, dusty single-sector WFI views can look less dusty and less vibrant after stacking
+        into a mosaic. This is an open investigation—not a resolved bug. Compare a single sector and its mosaic with
+        identical viewer settings, and isolate one stage at a time: WCS reprojection, pairwise overlap background
+        leveling, weighted coaddition, <code class="text-[#e6edf3]">heal_and_bg()</code>, per-band scaling/stretch,
+        <code class="text-[#e6edf3]">BAND_SPECS</code> mapping, and output color-space conversion.
+      </p>
+    </section>
+
+    <!-- Separate Dev Log (NOT Releases) -->
+    <section id="devlog" class="space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-xl font-semibold text-[#e6edf3]">Dev Log</h2>
+          <p class="text-xs text-[#8b949e]">Working notes and technical observations—separate from GitHub Releases.</p>
+        </div>
+        <div class="flex flex-wrap gap-1.5">
+          <button type="button" class="gh-btn gh-btn-active px-2.5 py-1 text-xs" onclick="filterDevlog('all', this)">All</button>
+          <button type="button" class="gh-btn px-2.5 py-1 text-xs" onclick="filterDevlog('ingest', this)">Ingest</button>
+          <button type="button" class="gh-btn px-2.5 py-1 text-xs" onclick="filterDevlog('viewer', this)">Viewer</button>
+          <button type="button" class="gh-btn px-2.5 py-1 text-xs" onclick="filterDevlog('investigation', this)">Mosaic Issue</button>
+        </div>
+      </div>
+      <div id="devlog-list" class="space-y-2.5"></div>
+    </section>
+
+    <!-- Separate GitHub Releases (NOT Conflated with Dev Log) -->
+    <section id="releases" class="gh-card p-5 space-y-3">
+      <div class="flex items-center justify-between border-b border-[#30363d] pb-3">
+        <div>
+          <h2 class="text-xl font-semibold text-[#e6edf3]">Releases</h2>
+          <p class="text-xs text-[#8b949e]">Tagged/packaged snapshots—distinct from Dev Log entries above.</p>
+        </div>
+        <span class="gh-pill">Standalone scripts</span>
+      </div>
+      <div class="space-y-2 text-xs text-[#8b949e]">
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#30363d] bg-[#0d1117] p-3">
+          <div>
+            <span class="font-semibold text-[#e6edf3]">pyproject.toml.txt metadata</span>
+            <span class="ml-2 font-mono text-[#58a6ff]">0.2.0 (reference only)</span>
+            <p class="mt-1">Reference metadata in the repo; the repository is not yet pip-installable and <code class="text-[#e6edf3]">roman-wfi</code> is not wired up.</p>
+          </div>
+          <span class="gh-pill">Not a published wheel</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Nice-to-Have Ideas (No Promises) -->
+    <section class="gh-card p-5 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="text-lg font-semibold text-[#e6edf3]">Nice-to-Have Ideas (No Promises)</h2>
+        <span class="gh-pill">Wish list · Not a roadmap</span>
+      </div>
+      <ul class="list-inside list-disc space-y-1.5 text-xs text-[#8b949e] sm:text-sm">
+        <li><strong class="text-[#e6edf3]">Proper curves / throughput integration:</strong> Compare <code class="text-[#e6edf3]">BAND_SPECS</code> against official STScI WFI effective-area curves (wish-list item; no commitment).</li>
+        <li><strong class="text-[#e6edf3]">ICC profile handling:</strong> Optional profile metadata on exported TIFFs.</li>
+        <li><strong class="text-[#e6edf3]">Tests &amp; memory checks:</strong> Verification for deduplication, fallback skycells, and large mosaics.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="border-t border-[#30363d] py-6 text-center text-xs text-[#8b949e]">
+    <a href="https://github.com/ImanS5/NGRT-rainbow" target="_blank" rel="noopener noreferrer" class="gh-link">ImanS5/NGRT-rainbow</a>
+    · Independent project (not an official NASA, STScI, or MAST product)
+  </footer>
+
+  <script>
+    const BAND_SPECS = [
+      { band: "F062", lam: 0.62, width: 0.27, gain: 1.00, lift: 0.00, soft: 3.0, role: "rgb" },
+      { band: "F087", lam: 0.87, width: 0.22, gain: 1.00, lift: 0.00, soft: 3.0, role: "rgb" },
+      { band: "F106", lam: 1.06, width: 0.27, gain: 1.00, lift: 0.00, soft: 3.0, role: "rgb" },
+      { band: "F129", lam: 1.29, width: 0.26, gain: 1.00, lift: 0.00, soft: 3.0, role: "rgb" },
+      { band: "F146", lam: 1.46, width: 1.15, gain: 0.35, lift: 0.15, soft: 4.5, role: "tinted_luma" },
+      { band: "F158", lam: 1.58, width: 0.34, gain: 1.00, lift: 0.00, soft: 3.0, role: "rgb" },
+      { band: "F184", lam: 1.84, width: 0.34, gain: 1.00, lift: 0.00, soft: 3.0, role: "rgb" },
+      { band: "F213", lam: 2.13, width: 0.31, gain: 1.00, lift: 0.00, soft: 3.0, role: "rgb" },
+    ];
+
+    const ASSETS = [
+      {
+        file: "NGRT Rainbow User Process diagram.jpg",
+        title: "User Process Diagram",
+        caption: "Top half (Preparation, Scope, Post-processing) and bottom half (Inputs → Software → Outputs) from Obsidian Canvas."
+      },
+      {
+        file: "image_1fff16.png",
+        title: "STScI WFI Effective Area Plot",
+        caption: "Official WFI filter effective-area curves (m²) from roman-docs.stsci.edu; not integrated by synphot in the current scripts."
+      },
+      {
+        file: "msedge_Iiumd736h5.png",
+        title: "MAST Quick Download (zip)",
+        caption: "MAST download menu showing Quick Download (zip) and Recommended Files for a target search."
+      },
+      {
+        file: "msedge_Clltl53Fpz.jpg",
+        title: "MAST WFI Search Results",
+        caption: "Example Roman WFI skycell results table and footprint overlay prior to downloading .asdf files."
+      },
+      {
+        file: "python_GzBM2V8Vn2.jpg",
+        title: "Viewer on Nebula (M42-style)",
+        caption: "ngrt-wfi-image_builder.py interactive Matplotlib UI with stretch modes, color spaces, and F146 sliders."
+      },
+      {
+        file: "python_PtQ0mlctwU.jpg",
+        title: "Mosaic Footprint & Skycell Edge",
+        caption: "Viewer showing reprojected multi-band coverage boundaries and starfield framing."
+      }
+    ];
+
+    const DEVLOG = [
+      {
+        tag: "ingest",
+        label: "asdf2fits.py",
+        title: "Recursive ASDF ingest, digest deduplication, and WCS mosaics",
+        text: "Preserves negative/HDR values while zeroing non-positive weights; falls back to per-skycell FITS files if WCS reprojection fails."
+      },
+      {
+        tag: "viewer",
+        label: "ngrt-wfi-image_builder.py",
+        title: "Hardcoded BAND_SPECS mapping & F146 tinted_luma shelf",
+        text: "Compresses 0.62–2.13 µm into RGB primaries with width desaturation and exports float32 TIFF + JSON sidecar."
+      },
+      {
+        tag: "investigation",
+        label: "Open Issue",
+        title: "Single-sector dust/vibrancy vs. mosaic stacking",
+        text: "Comparing overlap background leveling, weighted stacking, and stretch normalization on identical inputs."
+      }
+    ];
+
+    let assetMode = "placeholder";
+
+    function setProcessBlock(block) {
+      const top = document.getElementById("process-block-top");
+      const bottom = document.getElementById("process-block-bottom");
+      const btnTop = document.getElementById("btn-block-top");
+      const btnBottom = document.getElementById("btn-block-bottom");
+      if (block === "top") {
+        top.classList.remove("hidden");
+        bottom.classList.add("hidden");
+        btnTop.classList.add("gh-btn-active");
+        btnBottom.classList.remove("gh-btn-active");
+      } else {
+        top.classList.add("hidden");
+        bottom.classList.remove("hidden");
+        btnBottom.classList.add("gh-btn-active");
+        btnTop.classList.remove("gh-btn-active");
+      }
+    }
+
+    function spectralBandRgb(lamUm, widthUm) {
+      const t = Math.min(Math.max((lamUm - 0.62) / (2.13 - 0.62), 0), 1);
+      const r = Math.pow(Math.min(Math.max((t - 0.34) / 0.52, 0), 1), 0.85) + 0.16 * Math.exp(-0.5 * Math.pow((t - 0.0) / 0.16, 2));
+      const g = Math.exp(-0.5 * Math.pow((t - 0.50) / 0.24, 2));
+      const b = Math.exp(-0.5 * Math.pow((t - 0.10) / 0.22, 2));
+      const maxC = Math.max(r, g, b, 1e-6);
+      const bw = Math.min(Math.max((widthUm - 0.30) / 0.90, 0), 1) * 0.35;
+      const mix = (c) => Math.round(((1 - bw) * (c / maxC) + bw) * 255);
+      return `rgb(${mix(r)}, ${mix(g)}, ${mix(b)})`;
+    }
+
+    function f146ShelfRgb(shelf) {
+      const s = Math.min(Math.max(shelf, 0), 1);
+      const yellow = [255, 217, 31];
+      const green = [46, 255, 82];
+      const cyan = [26, 217, 255];
+      const a = s < 0.5 ? yellow : green;
+      const b = s < 0.5 ? green : cyan;
+      const u = s < 0.5 ? s / 0.5 : (s - 0.5) / 0.5;
+      const rgb = a.map((v, i) => Math.round((1 - u) * v + u * b[i]));
+      return `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
+    }
+
+    function drawSpectralComparison() {
+      const canvas = document.getElementById("spectral-canvas");
+      if (!canvas) return;
+      const dpr = window.devicePixelRatio || 1;
+      const w = canvas.clientWidth || 900;
+      const h = 300;
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const shelfEl = document.getElementById("f146-shelf-demo");
+      const shelf = shelfEl ? parseFloat(shelfEl.value) : 0.5;
+      const shelfValEl = document.getElementById("f146-shelf-val");
+      if (shelfValEl) shelfValEl.textContent = shelf.toFixed(2);
+
+      const pad = { top: 26, right: 18, bottom: 42, left: 52 };
+      const pw = w - pad.left - pad.right;
+      const ph = h - pad.top - pad.bottom;
+      const minLam = 0.45;
+      const maxLam = 2.55;
+
+      ctx.fillStyle = "#0d1117";
+      ctx.fillRect(0, 0, w, h);
+
+      ctx.strokeStyle = "#21262d";
+      ctx.lineWidth = 1;
+      for (let lam = 0.5; lam <= 2.5; lam += 0.25) {
+        const x = pad.left + ((lam - minLam) / (maxLam - minLam)) * pw;
+        ctx.beginPath();
+        ctx.moveTo(x, pad.top);
+        ctx.lineTo(x, pad.top + ph);
+        ctx.stroke();
+        ctx.fillStyle = "#8b949e";
+        ctx.font = "11px ui-monospace, monospace";
+        ctx.textAlign = "center";
+        ctx.fillText(lam.toFixed(2), x, pad.top + ph + 17);
+      }
+
+      ctx.fillStyle = "#e6edf3";
+      ctx.font = "12px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("Wavelength (µm) — BAND_SPECS Centers & Configured Widths (Not synphot Integration)", pad.left + pw / 2, h - 8);
+
+      // F146 tinted_luma band
+      const fx0 = pad.left + ((0.90 - minLam) / (maxLam - minLam)) * pw;
+      const fx1 = pad.left + ((2.06 - minLam) / (maxLam - minLam)) * pw;
+      const fCol = f146ShelfRgb(shelf);
+      ctx.fillStyle = fCol.replace("rgb(", "rgba(").replace(")", ", 0.14)");
+      ctx.fillRect(fx0, pad.top + ph * 0.15, fx1 - fx0, ph * 0.85);
+      ctx.strokeStyle = fCol;
+      ctx.setLineDash([5, 4]);
+      ctx.strokeRect(fx0, pad.top + ph * 0.15, fx1 - fx0, ph * 0.85);
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#e6edf3";
+      ctx.font = "11px ui-monospace, monospace";
+      ctx.textAlign = "left";
+      ctx.fillText(`F146 tinted_luma (shelf=${shelf.toFixed(2)})`, fx0 + 6, pad.top + ph * 0.15 + 14);
+
+      BAND_SPECS.filter((b) => b.role === "rgb").forEach((spec) => {
+        const col = spectralBandRgb(spec.lam, spec.width);
+        const sigma = spec.width * 0.36;
+        ctx.beginPath();
+        for (let i = 0; i <= 140; i++) {
+          const lam = minLam + (i / 140) * (maxLam - minLam);
+          const yVal = Math.exp(-0.5 * Math.pow((lam - spec.lam) / sigma, 2));
+          const px = pad.left + ((lam - minLam) / (maxLam - minLam)) * pw;
+          const py = pad.top + ph - yVal * (ph * 0.82);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        const peakX = pad.left + ((spec.lam - minLam) / (maxLam - minLam)) * pw;
+        ctx.fillStyle = col;
+        ctx.font = "10px ui-monospace, monospace";
+        ctx.textAlign = "center";
+        ctx.fillText(spec.band, peakX, pad.top + 12);
+      });
+    }
+
+    function setAssetMode(mode) {
+      assetMode = mode;
+      document.getElementById("btn-mode-placeholder").classList.toggle("gh-btn-active", mode === "placeholder");
+      document.getElementById("btn-mode-live").classList.toggle("gh-btn-active", mode === "live");
+      renderAssets();
+    }
+
+    function renderAssets() {
+      const grid = document.getElementById("asset-grid");
+      if (!grid) return;
+      grid.innerHTML = ASSETS.map((a, idx) => {
+        const encoded = encodeURI(a.file);
+        const mediaHtml = assetMode === "live"
+          ? `<img src="./assets/${encoded}" alt="${a.title}" class="aspect-[16/10] w-full object-cover bg-[#0d1117]" onerror="this.outerHTML='<div class=\\'flex aspect-[16/10] w-full flex-col items-center justify-center bg-[#0d1117] p-3 text-center text-xs text-[#8b949e]\\'><span class=\\'font-mono text-[#d29922]\\'>Missing ./assets/${a.file}</span><span class=\\'mt-1\\'>Commit file to assets/ to display.</span></div>'" />`
+          : `<div class="flex aspect-[16/10] w-full flex-col items-center justify-center bg-[#0d1117] p-4 text-center">
+               <span class="gh-pill">./assets/${a.file}</span>
+               <p class="mt-2 text-xs font-medium text-[#e6edf3]">${a.title}</p>
+             </div>`;
+        return `
+          <figure class="gh-card overflow-hidden flex flex-col justify-between">
+            ${mediaHtml}
+            <figcaption class="border-t border-[#30363d] p-3 text-xs text-[#8b949e]">
+              <div class="font-semibold text-[#e6edf3]">${a.title}</div>
+              <p class="mt-1 leading-relaxed">${a.caption}</p>
+            </figcaption>
+          </figure>
+        `;
+      }).join("");
+    }
+
+    function renderDevlog(filter = "all") {
+      const list = document.getElementById("devlog-list");
+      if (!list) return;
+      const rows = filter === "all" ? DEVLOG : DEVLOG.filter((d) => d.tag === filter);
+      list.innerHTML = rows.map((d) => `
+        <article class="gh-card p-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-semibold text-[#e6edf3]">${d.title}</h3>
+            <span class="gh-pill">${d.label}</span>
+          </div>
+          <p class="mt-1.5 text-xs leading-relaxed text-[#8b949e]">${d.text}</p>
+        </article>
+      `).join("");
+    }
+
+    function filterDevlog(tag, btn) {
+      document.querySelectorAll("#devlog button").forEach((b) => b.classList.remove("gh-btn-active"));
+      if (btn) btn.classList.add("gh-btn-active");
+      renderDevlog(tag);
+    }
+
+    window.addEventListener("resize", drawSpectralComparison);
+    renderAssets();
+    renderDevlog("all");
+    drawSpectralComparison();
+  </script>
+</body>
+</html>
