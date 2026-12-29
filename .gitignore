@@ -10,4 +10,8 @@ build/
 *.tif
 *.tiff
 *.png
+*.heif
+*.heic
+*.jpg
+*.jpeg
 .venv/
