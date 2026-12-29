@@ -150,29 +150,34 @@ def stretch_band(
     ghs_b: float,
 ) -> np.ndarray:
     s_floor = max(float(scale), 1e-3)
-    x = np.maximum((arr - lift * s_floor) / s_floor, 0.0)
+    # Use a finer black-point step so lift carves shadows without instant zero-out
+    x = np.maximum(arr / s_floor - lift * 0.35, 0.0)
 
     if mode == "linear":
-        return x.astype(np.float32)
-    if mode == "asinh":
+        gamma = float(np.clip(3.0 / max(soft, 0.2), 0.35, 2.5))
+        y = np.power(x, gamma)
+    elif mode == "asinh":
         k = max(float(soft), 0.1)
-        return (np.arcsinh(x * k) / np.arcsinh(k)).astype(np.float32)
-    if mode == "log":
+        y = np.arcsinh(x * k) / np.arcsinh(k)
+    elif mode == "log":
         k = max(float(soft), 0.1)
-        return (np.log1p(x * k) / np.log1p(k)).astype(np.float32)
-    if mode == "mtf":
+        y = np.log1p(x * k) / np.log1p(k)
+    elif mode == "mtf":
         m = float(np.clip(midtone, 0.02, 0.98))
         xn = x / (x + 8.0)
         num = (m - 1.0) * xn
         den = (2.0 * m - 1.0) * xn - m
         safe_den = np.where(np.abs(den) < 1e-9, 1e-9, den)
-        return np.clip(num / safe_den, 0.0, 1.5).astype(np.float32)
-    if mode == "ghs":
+        gamma = float(np.clip(3.0 / max(soft, 0.2), 0.5, 1.8))
+        y = np.power(np.clip(num / safe_den, 0.0, 1.5), gamma)
+    elif mode == "ghs":
         b = max(float(ghs_b), 0.1)
         sp = max(float(soft), 0.5)
-        return (np.log1p(b * x) / np.maximum(np.log1p(b * (x + sp)), 1e-6)).astype(np.float32)
+        y = np.log1p(b * x) / np.maximum(np.log1p(b * (x + sp)), 1e-6)
+    else:
+        raise ValueError(f"Unknown stretch mode: {mode}")
 
-    raise ValueError(f"Unknown stretch mode: {mode}")
+    return np.asarray(y, dtype=np.float32)
 
 
 def apply_dark_theme(fig, ax, controls) -> None:
@@ -297,14 +302,13 @@ def launch_viewer(
             locked_denom["value"] = compute_denom(rgb, norm_pct)
         scaled = (rgb / locked_denom["value"]) * (2.0 ** ev)
         if soft_roll["active"]:
-            rolled = np.arcsinh(scaled * 1.35) / np.arcsinh(1.35)
+            rolled = np.arcsinh(scaled * 1.5) / np.arcsinh(1.5)
             return np.clip(rolled, 0.0, 2.0).astype(np.float32)
         return np.clip(scaled, 0.0, 2.0).astype(np.float32)
 
-    fig, ax = plt.subplots(figsize=(11.8, 10.6))
-    row_h = 0.022
-    bottom_pad = 0.17 + len(present) * (row_h + 0.006) + 0.06
-    plt.subplots_adjust(left=0.14, bottom=bottom_pad, right=0.96, top=0.96)
+    # Big image on the left, compact controls docked on the right
+    fig = plt.figure(figsize=(15.5, 9.2))
+    ax = fig.add_axes([0.02, 0.06, 0.58, 0.90])
 
     init_params = {
         b: (BAND_SPECS[b]["gain"], BAND_SPECS[b]["lift"], BAND_SPECS[b]["soft"])
@@ -316,35 +320,41 @@ def launch_viewer(
     artist = ax.imshow(np.clip(frame0, 0.0, 1.0))
     ax.axis("off")
 
-    sliders = {}
-    for i, b in enumerate(present):
-        y = bottom_pad - 0.05 - i * (row_h + 0.006)
-        spec = BAND_SPECS[b]
-        sg = Slider(plt.axes([0.21, y, 0.20, row_h]), f"{b} gain", 0.0, 2.5, valinit=spec["gain"])
-        sl = Slider(plt.axes([0.48, y, 0.19, row_h]), "lift", -1.0, 3.0, valinit=spec["lift"])
-        ss = Slider(plt.axes([0.74, y, 0.20, row_h]), "curve", 0.2, 12.0, valinit=spec["soft"])
-        sliders[b] = (sg, sl, ss)
-
-    s_shelf = Slider(plt.axes([0.24, 0.105, 0.30, row_h]), "F146 shelf", 0.0, 1.0, valinit=0.5)
-    s_smix = Slider(plt.axes([0.64, 0.105, 0.30, row_h]), "shelf mix", 0.0, 1.0, valinit=0.65)
-    s_luma = Slider(plt.axes([0.24, 0.065, 0.22, row_h]), "F146 luma", 0.0, 0.8, valinit=0.25)
-    s_ev = Slider(plt.axes([0.53, 0.065, 0.19, row_h]), "EV", -3.0, 3.0, valinit=0.0)
-    s_norm = Slider(plt.axes([0.78, 0.065, 0.16, row_h]), "norm pct", 98.0, 99.99, valinit=99.95)
-    s_mid = Slider(plt.axes([0.24, 0.025, 0.20, row_h]), "MTF mid", 0.02, 0.90, valinit=0.25)
-    s_ghs = Slider(plt.axes([0.51, 0.025, 0.18, row_h]), "GHS b", 0.1, 8.0, valinit=1.5)
-
-    rax = plt.axes([0.015, bottom_pad - 0.05 - (len(present) - 1) * (row_h + 0.006), 0.095, 0.20])
+    ctrl_x = 0.63
+    ctrl_w = 0.35
+    rax = fig.add_axes([ctrl_x, 0.80, 0.14, 0.16])
     radio_mode = RadioButtons(rax, STRETCH_MODES, active=0)
 
-    chk_ax = plt.axes([0.015, 0.065, 0.115, 0.075])
+    chk_ax = fig.add_axes([ctrl_x + 0.16, 0.84, 0.18, 0.12])
     checks = CheckButtons(chk_ax, ["Auto Norm", "Soft Roll"], [True, True])
-    mode_badge = fig.text(0.015, 0.025, "mode: linear", color=DARK_THEME["accent"], fontsize=9)
+    mode_badge = fig.text(ctrl_x + 0.16, 0.805, "mode: linear + roll", color=DARK_THEME["accent"], fontsize=9)
 
-    btn_lock = Button(plt.axes([0.72, 0.020, 0.08, 0.036]), "Re-Norm")
-    btn_reset = Button(plt.axes([0.81, 0.020, 0.07, 0.036]), "Reset")
-    btn_exp = Button(plt.axes([0.89, 0.020, 0.08, 0.036]), "Export f32")
+    sliders = {}
+    row_h = 0.026
+    gap = 0.008
+    top_y = 0.74
+    for i, b in enumerate(present):
+        y = top_y - i * (row_h + gap)
+        spec = BAND_SPECS[b]
+        sg = Slider(fig.add_axes([ctrl_x + 0.06, y, 0.09, row_h]), f"{b}", 0.0, 2.5, valinit=spec["gain"])
+        sl = Slider(fig.add_axes([ctrl_x + 0.19, y, 0.07, row_h]), "lift", -1.0, 3.0, valinit=spec["lift"])
+        ss = Slider(fig.add_axes([ctrl_x + 0.29, y, 0.065, row_h]), "crv", 0.2, 12.0, valinit=spec["soft"])
+        sliders[b] = (sg, sl, ss)
 
-    timer = fig.canvas.new_timer(interval=60)
+    base_y = 0.24
+    s_shelf = Slider(fig.add_axes([ctrl_x + 0.09, base_y, 0.26, row_h]), "F146 shelf", 0.0, 1.0, valinit=0.5)
+    s_smix = Slider(fig.add_axes([ctrl_x + 0.09, base_y - 0.036, 0.26, row_h]), "shelf mix", 0.0, 1.0, valinit=0.65)
+    s_luma = Slider(fig.add_axes([ctrl_x + 0.09, base_y - 0.072, 0.26, row_h]), "F146 luma", 0.0, 0.8, valinit=0.25)
+    s_ev = Slider(fig.add_axes([ctrl_x + 0.09, base_y - 0.108, 0.11, row_h]), "EV", -3.0, 3.0, valinit=0.0)
+    s_norm = Slider(fig.add_axes([ctrl_x + 0.245, base_y - 0.108, 0.105, row_h]), "norm%", 98.0, 99.99, valinit=99.95)
+    s_mid = Slider(fig.add_axes([ctrl_x + 0.09, base_y - 0.144, 0.11, row_h]), "MTF mid", 0.02, 0.90, valinit=0.25)
+    s_ghs = Slider(fig.add_axes([ctrl_x + 0.245, base_y - 0.144, 0.105, row_h]), "GHS b", 0.1, 8.0, valinit=1.5)
+
+    btn_lock = Button(fig.add_axes([ctrl_x, 0.025, 0.10, 0.042]), "Re-Norm")
+    btn_reset = Button(fig.add_axes([ctrl_x + 0.12, 0.025, 0.10, 0.042]), "Reset")
+    btn_exp = Button(fig.add_axes([ctrl_x + 0.24, 0.025, 0.11, 0.042]), "Export f32")
+
+    timer = fig.canvas.new_timer(interval=50)
     timer.single_shot = True
 
     def current_params():
@@ -356,7 +366,7 @@ def launch_viewer(
             tags.append("roll")
         mode_badge.set_text(" + ".join(tags))
         for _, _, ss in sliders.values():
-            ss.label.set_color(DARK_THEME["muted"] if mode in ("mtf", "linear") else DARK_THEME["text"])
+            ss.label.set_color(DARK_THEME["text"])
         s_mid.label.set_color(DARK_THEME["text"] if mode == "mtf" else DARK_THEME["muted"])
         s_ghs.label.set_color(DARK_THEME["text"] if mode == "ghs" else DARK_THEME["muted"])
 
@@ -437,7 +447,7 @@ def launch_viewer(
         denom = locked_denom["value"] or compute_denom(rgb, s_norm.val)
         scaled = (rgb / denom) * (2.0 ** s_ev.val)
         if soft_roll["active"]:
-            full = np.clip(np.arcsinh(scaled * 1.35) / np.arcsinh(1.35), 0.0, 2.0).astype(np.float32)
+            full = np.clip(np.arcsinh(scaled * 1.5) / np.arcsinh(1.5), 0.0, 2.0).astype(np.float32)
         else:
             full = np.clip(scaled, 0.0, 2.0).astype(np.float32)
 
