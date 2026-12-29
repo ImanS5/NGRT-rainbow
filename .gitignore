@@ -14,4 +14,8 @@ build/
 *.heic
 *.jpg
 *.jpeg
+roman_wfi_linear_f32.json
+roman_wfi_mtf_display_p3_f32.json
+roman_wfi_linear_f32.tif.xmp
+roman_wfi_mtf_display_p3_f32.tif.xmp
 .venv/
