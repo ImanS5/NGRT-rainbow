@@ -150,11 +150,10 @@ def stretch_band(
     ghs_b: float,
 ) -> np.ndarray:
     s_floor = max(float(scale), 1e-3)
-    # Use a finer black-point step so lift carves shadows without instant zero-out
-    x = np.maximum(arr / s_floor - lift * 0.35, 0.0)
+    x = np.maximum(arr / s_floor - lift * 0.60, 0.0)
 
     if mode == "linear":
-        gamma = float(np.clip(3.0 / max(soft, 0.2), 0.35, 2.5))
+        gamma = float(np.clip(3.0 / max(soft, 0.2), 0.30, 3.0))
         y = np.power(x, gamma)
     elif mode == "asinh":
         k = max(float(soft), 0.1)
@@ -164,15 +163,14 @@ def stretch_band(
         y = np.log1p(x * k) / np.log1p(k)
     elif mode == "mtf":
         m = float(np.clip(midtone, 0.02, 0.98))
-        xn = x / (x + 8.0)
+        xn = x / (x + 4.0)
         num = (m - 1.0) * xn
         den = (2.0 * m - 1.0) * xn - m
         safe_den = np.where(np.abs(den) < 1e-9, 1e-9, den)
-        gamma = float(np.clip(3.0 / max(soft, 0.2), 0.5, 1.8))
-        y = np.power(np.clip(num / safe_den, 0.0, 1.5), gamma)
+        y = np.clip(num / safe_den, 0.0, 1.5)
     elif mode == "ghs":
         b = max(float(ghs_b), 0.1)
-        sp = max(float(soft), 0.5)
+        sp = float(np.clip(soft / 6.0, 0.1, 2.5))
         y = np.log1p(b * x) / np.maximum(np.log1p(b * (x + sp)), 1e-6)
     else:
         raise ValueError(f"Unknown stretch mode: {mode}")
@@ -251,7 +249,7 @@ def launch_viewer(
     soft_roll = {"active": True}
     locked_denom = {"value": None}
 
-    def compose_raw_rgb(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix):
+    def compose_raw_rgb(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix, magenta_mix):
         stretched = {
             b: stretch_band(
                 arr,
@@ -272,11 +270,14 @@ def launch_viewer(
         luma_w = 0.0
 
         shelf_col = f146_shelf_rgb(shelf)
+        magenta_vec = np.array([1.0, 0.0, 1.0], dtype=np.float64)
         for b, img in stretched.items():
             g = max(params[b][0], 0.0)
             c = base_colors[b].copy()
             if b == "F146":
                 c = (1.0 - shelf_mix) * c + shelf_mix * shelf_col
+            elif magenta_mix > 0.0 and BAND_SPECS[b]["lam"] in (0.62, 2.13):
+                c = (1.0 - magenta_mix) * c + magenta_mix * magenta_vec
             c *= g
             rgb += img[..., None] * c[None, None, :]
             color_norm += c
@@ -296,8 +297,8 @@ def launch_viewer(
         ref = luma[active] if np.any(active) else luma.ravel()
         return max(float(np.percentile(ref, norm_pct)), 1e-6)
 
-    def finalize_frame(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix, norm_pct, ev):
-        rgb = compose_raw_rgb(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix)
+    def finalize_frame(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix, magenta_mix, norm_pct, ev):
+        rgb = compose_raw_rgb(band_dict, params, mode, midtone, ghs_b, f146_luma, shelf, shelf_mix, magenta_mix)
         if auto_norm["active"] or locked_denom["value"] is None:
             locked_denom["value"] = compute_denom(rgb, norm_pct)
         scaled = (rgb / locked_denom["value"]) * (2.0 ** ev)
@@ -306,7 +307,6 @@ def launch_viewer(
             return np.clip(rolled, 0.0, 2.0).astype(np.float32)
         return np.clip(scaled, 0.0, 2.0).astype(np.float32)
 
-    # Big image on the left, compact controls docked on the right
     fig = plt.figure(figsize=(15.5, 9.2))
     ax = fig.add_axes([0.02, 0.06, 0.58, 0.90])
 
@@ -315,13 +315,12 @@ def launch_viewer(
         for b in present
     }
     frame0 = finalize_frame(
-        preview_bands, init_params, "linear", 0.25, 1.5, 0.25, 0.5, 0.65, 99.95, 0.0
+        preview_bands, init_params, "linear", 0.25, 1.5, 0.25, 0.5, 0.65, 0.0, 99.95, 0.0
     )
-    artist = ax.imshow(np.clip(frame0, 0.0, 1.0))
+    artist = ax.imshow(np.clip(frame0, 0.0, 1.0), aspect="equal")
     ax.axis("off")
 
     ctrl_x = 0.63
-    ctrl_w = 0.35
     rax = fig.add_axes([ctrl_x, 0.80, 0.14, 0.16])
     radio_mode = RadioButtons(rax, STRETCH_MODES, active=0)
 
@@ -336,14 +335,15 @@ def launch_viewer(
     for i, b in enumerate(present):
         y = top_y - i * (row_h + gap)
         spec = BAND_SPECS[b]
-        sg = Slider(fig.add_axes([ctrl_x + 0.06, y, 0.09, row_h]), f"{b}", 0.0, 2.5, valinit=spec["gain"])
-        sl = Slider(fig.add_axes([ctrl_x + 0.19, y, 0.07, row_h]), "lift", -1.0, 3.0, valinit=spec["lift"])
-        ss = Slider(fig.add_axes([ctrl_x + 0.29, y, 0.065, row_h]), "crv", 0.2, 12.0, valinit=spec["soft"])
+        sg = Slider(fig.add_axes([ctrl_x + 0.06, y, 0.09, row_h]), f"{b}", 0.0, 2.5, valinit=spec["gain"], valfmt="%.3f")
+        sl = Slider(fig.add_axes([ctrl_x + 0.19, y, 0.07, row_h]), "lift", -1.0, 3.0, valinit=spec["lift"], valfmt="%.3f")
+        ss = Slider(fig.add_axes([ctrl_x + 0.29, y, 0.065, row_h]), "crv", 0.2, 12.0, valinit=spec["soft"], valfmt="%.3f")
         sliders[b] = (sg, sl, ss)
 
-    base_y = 0.24
+    base_y = 0.26
     s_shelf = Slider(fig.add_axes([ctrl_x + 0.09, base_y, 0.26, row_h]), "F146 shelf", 0.0, 1.0, valinit=0.5)
-    s_smix = Slider(fig.add_axes([ctrl_x + 0.09, base_y - 0.036, 0.26, row_h]), "shelf mix", 0.0, 1.0, valinit=0.65)
+    s_smix = Slider(fig.add_axes([ctrl_x + 0.09, base_y - 0.036, 0.12, row_h]), "shelf mix", 0.0, 1.0, valinit=0.65)
+    s_mag = Slider(fig.add_axes([ctrl_x + 0.25, base_y - 0.036, 0.10, row_h]), "R+B mag", 0.0, 1.0, valinit=0.0)
     s_luma = Slider(fig.add_axes([ctrl_x + 0.09, base_y - 0.072, 0.26, row_h]), "F146 luma", 0.0, 0.8, valinit=0.25)
     s_ev = Slider(fig.add_axes([ctrl_x + 0.09, base_y - 0.108, 0.11, row_h]), "EV", -3.0, 3.0, valinit=0.0)
     s_norm = Slider(fig.add_axes([ctrl_x + 0.245, base_y - 0.108, 0.105, row_h]), "norm%", 98.0, 99.99, valinit=99.95)
@@ -367,8 +367,8 @@ def launch_viewer(
         mode_badge.set_text(" + ".join(tags))
         for _, _, ss in sliders.values():
             ss.label.set_color(DARK_THEME["text"])
-        s_mid.label.set_color(DARK_THEME["text"] if mode == "mtf" else DARK_THEME["muted"])
-        s_ghs.label.set_color(DARK_THEME["text"] if mode == "ghs" else DARK_THEME["muted"])
+        s_mid.label.set_color(DARK_THEME["accent"] if mode == "mtf" else DARK_THEME["muted"])
+        s_ghs.label.set_color(DARK_THEME["accent"] if mode == "ghs" else DARK_THEME["muted"])
 
     def render_now():
         mode = radio_mode.value_selected
@@ -382,6 +382,7 @@ def launch_viewer(
             s_luma.val,
             s_shelf.val,
             s_smix.val,
+            s_mag.val,
             s_norm.val,
             s_ev.val,
         )
@@ -398,7 +399,7 @@ def launch_viewer(
         sg.on_changed(schedule_update)
         sl.on_changed(schedule_update)
         ss.on_changed(schedule_update)
-    for sl in (s_shelf, s_smix, s_luma, s_ev, s_norm, s_mid, s_ghs):
+    for sl in (s_shelf, s_smix, s_mag, s_luma, s_ev, s_norm, s_mid, s_ghs):
         sl.on_changed(schedule_update)
 
     def on_check(label):
@@ -423,6 +424,7 @@ def launch_viewer(
             sliders[b][2].set_val(spec["soft"])
         s_shelf.set_val(0.5)
         s_smix.set_val(0.65)
+        s_mag.set_val(0.0)
         s_luma.set_val(0.25)
         s_ev.set_val(0.0)
         s_norm.set_val(99.95)
@@ -443,6 +445,7 @@ def launch_viewer(
             s_luma.val,
             s_shelf.val,
             s_smix.val,
+            s_mag.val,
         )
         denom = locked_denom["value"] or compute_denom(rgb, s_norm.val)
         scaled = (rgb / denom) * (2.0 ** s_ev.val)
@@ -465,6 +468,7 @@ def launch_viewer(
                 "f146_luma": float(s_luma.val),
                 "f146_shelf": float(s_shelf.val),
                 "shelf_mix": float(s_smix.val),
+                "magenta_mix": float(s_mag.val),
                 "mtf_mid": float(s_mid.val),
                 "ghs_b": float(s_ghs.val),
                 "bands": {b: {"gain": params[b][0], "lift": params[b][1], "curve": params[b][2]} for b in present},
@@ -478,7 +482,7 @@ def launch_viewer(
     btn_reset.on_clicked(on_reset)
     btn_exp.on_clicked(on_export)
 
-    all_sliders = [s_shelf, s_smix, s_luma, s_ev, s_norm, s_mid, s_ghs]
+    all_sliders = [s_shelf, s_smix, s_mag, s_luma, s_ev, s_norm, s_mid, s_ghs]
     for sg, sl, ss in sliders.values():
         all_sliders.extend([sg, sl, ss])
     apply_dark_theme(
