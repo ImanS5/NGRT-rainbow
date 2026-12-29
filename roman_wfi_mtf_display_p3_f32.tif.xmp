@@ -12,8 +12,8 @@
    xmpMM:DerivedFrom="roman_wfi_mtf_display_p3_f32.tif"
    xmp:Rating="1"
    darktable:import_timestamp="63934144315201343"
-   darktable:change_timestamp="63934144535463697"
-   darktable:export_timestamp="-1"
+   darktable:change_timestamp="63934144541802628"
+   darktable:export_timestamp="63934145054544640"
    darktable:print_timestamp="-1"
    darktable:xmp_version="5"
    darktable:raw_params="0"
@@ -21,7 +21,7 @@
    darktable:history_end="11"
    darktable:iop_order_version="5"
    darktable:history_basic_hash="f952fb8864e8d3fd065153c9a71f1822"
-   darktable:history_current_hash="357c8180ed8ddee9c5ac3909a207f078">
+   darktable:history_current_hash="0c7e424b5b95f03683411780cc27e0bf">
    <darktable:masks_history>
     <rdf:Seq/>
    </darktable:masks_history>
@@ -142,7 +142,7 @@
       darktable:operation="colorcontrast"
       darktable:enabled="1"
       darktable:modversion="2"
-      darktable:params="9999b93f000000000000803f0000000001000000"
+      darktable:params="9999993f000000000000803f0000000001000000"
       darktable:multi_name=""
       darktable:multi_name_hand_edited="0"
       darktable:multi_priority="0"
@@ -157,8 +157,8 @@
    </dc:description>
    <dc:subject>
     <rdf:Bag>
-     <rdf:li>changed</rdf:li>
      <rdf:li>darktable</rdf:li>
+     <rdf:li>exported</rdf:li>
      <rdf:li>format</rdf:li>
      <rdf:li>hdr</rdf:li>
      <rdf:li>mode</rdf:li>
@@ -167,7 +167,7 @@
    </dc:subject>
    <lr:hierarchicalSubject>
     <rdf:Bag>
-     <rdf:li>darktable|changed</rdf:li>
+     <rdf:li>darktable|exported</rdf:li>
      <rdf:li>darktable|format|tif</rdf:li>
      <rdf:li>darktable|mode|hdr</rdf:li>
     </rdf:Bag>
