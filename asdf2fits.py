@@ -51,30 +51,71 @@ def resolve_dirs(
     return input_dir, out_dir
 
 
+def extract_skycell_tag(path: Path, roman_tree: dict) -> str:
+    meta = roman_tree.get("meta", {}) if isinstance(roman_tree, dict) else {}
+    for key_path in (
+        ("wcs", "name"),
+        ("observation", "program"),
+        ("filename",),
+    ):
+        cur = meta
+        ok = True
+        for k in key_path:
+            if isinstance(cur, dict) and k in cur:
+                cur = cur[k]
+            else:
+                ok = False
+                break
+        if ok and cur:
+            return str(cur)
+    parts = path.stem.split("_")
+    for part in parts:
+        if "m" in part and ("x" in part or "y" in part):
+            return part
+    return "unknown"
+
+
 def run_ingest(root: Path, out_dir: Path) -> None:
+    print(f"[ingest] input_dir = {root.resolve()}")
+    print(f"[ingest] out_dir   = {out_dir.resolve()}")
+
     groups: dict[str, list[Path]] = defaultdict(list)
+    skycells_by_band: dict[str, set[str]] = defaultdict(set)
+
     for p in sorted(root.rglob("*.asdf")):
         with asdf.open(p) as af:
             r = af.tree["roman"]
-            band = str(r.get("meta", {}).get("instrument", {}).get("optical_element", "UNK"))
+            band = str(r.get("meta", {}).get("instrument", {}).get("optical_element", "UNK")).strip().upper()
             groups[band].append(p)
+            skycells_by_band[band].add(extract_skycell_tag(p, r))
 
     if not groups:
         print(f"No .asdf files found under: {root}")
         return
 
+    print("[ingest] discovered bands:", {b: len(v) for b, v in sorted(groups.items())})
     out_dir.mkdir(parents=True, exist_ok=True)
 
     for band, paths in sorted(groups.items()):
         num = None
         den = None
         cov = None
+        ref_shape = None
+        used_tiles = 0
+        skipped_shape = 0
 
         for p in paths:
             with asdf.open(p) as af:
                 r = af.tree["roman"]
                 data = np.asarray(r["data"], dtype=np.float64)
                 w = np.asarray(r["weight"], dtype=np.float64) if "weight" in r else np.ones_like(data)
+
+                if ref_shape is None:
+                    ref_shape = data.shape
+                elif data.shape != ref_shape:
+                    skipped_shape += 1
+                    print(f"  [WARN] {band}: skipping {p.name} shape {data.shape} != reference {ref_shape}")
+                    continue
 
                 valid = np.isfinite(data) & np.isfinite(w) & (w > 0)
                 if not np.any(valid):
@@ -93,29 +134,39 @@ def run_ingest(root: Path, out_dir: Path) -> None:
                 w_clean = np.where(clean, w, 0.0)
 
                 if num is None:
-                    num = np.zeros_like(data, dtype=np.float64)
-                    den = np.zeros_like(data, dtype=np.float64)
-                    cov = np.zeros(data.shape, dtype=np.int16)
+                    num = np.zeros(ref_shape, dtype=np.float64)
+                    den = np.zeros(ref_shape, dtype=np.float64)
+                    cov = np.zeros(ref_shape, dtype=np.int16)
 
                 num += sub * w_clean
                 den += w_clean
                 cov += clean.astype(np.int16)
+                used_tiles += 1
 
         if num is None:
+            print(f"  [WARN] {band}: no valid tiles accumulated; skipped.")
             continue
 
         master = np.where(den > 0, num / np.maximum(den, 1e-12), np.nan).astype(np.float32)
+        sky_list = sorted(skycells_by_band[band])
 
         hdu = fits.PrimaryHDU(master)
         hdu.header["BAND"] = band
-        hdu.header["NTILES"] = len(paths)
+        hdu.header["NTILES"] = used_tiles
+        hdu.header["NSKYS"] = len(sky_list)
+        hdu.header["SKYCELLS"] = ",".join(sky_list)[:68]
+        hdu.header["SRCROOT"] = root.name[:68]
         hdu.header["BUNIT"] = "sub_med_adu_or_mjysr"
         hdu.writeto(out_dir / f"roman_{band}_master.fits", overwrite=True)
 
         cov_hdu = fits.PrimaryHDU(cov)
         cov_hdu.writeto(out_dir / f"roman_{band}_cov.fits", overwrite=True)
 
-        print(f"Wrote {band} from {len(paths)} tiles -> nan_frac={np.mean(~np.isfinite(master)):.6f}")
+        print(
+            f"Wrote {band} from {used_tiles}/{len(paths)} tiles "
+            f"(skipped_shape={skipped_shape}, skycells={sky_list}) "
+            f"-> nan_frac={np.mean(~np.isfinite(master)):.6f}"
+        )
 
 
 def main() -> None:

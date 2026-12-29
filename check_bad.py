@@ -38,15 +38,23 @@ def resolve_masters_dir(masters_dir: Path | None, use_gui: bool) -> Path:
 
 
 def run_check(master_dir: Path) -> None:
+    print(f"[audit] masters_dir = {master_dir.resolve()}")
     found_any = False
     for band in BANDS:
         path = master_dir / f"roman_{band}_master.fits"
         if not path.exists():
             continue
         found_any = True
-        m = fits.getdata(path)
-        fin = np.isfinite(m)
+        with fits.open(path) as hdul:
+            hdr = hdul[0].header
+            m = np.asarray(hdul[0].data)
 
+        ntiles = hdr.get("NTILES", "?")
+        nskys = hdr.get("NSKYS", "?")
+        skycells = hdr.get("SKYCELLS", "?")
+        srcroot = hdr.get("SRCROOT", "?")
+
+        fin = np.isfinite(m)
         flat_clean = np.where(fin, m, 1e30).ravel()
         k = min(5, flat_clean.size)
         idx5 = np.argpartition(flat_clean, k - 1)[:k]
@@ -55,8 +63,8 @@ def run_check(master_dir: Path) -> None:
         vals = [float(m.ravel()[i]) for i in idx5]
 
         print(
-            f"{band}: nan_frac={1 - fin.mean():.6f} "
-            f"lt_-50_frac={(fin & (m < -50)).mean():.6f} "
+            f"{band}: shape={m.shape} ntiles={ntiles} nskys={nskys} skycells={skycells} src={srcroot} "
+            f"nan_frac={1 - fin.mean():.6f} lt_-50_frac={(fin & (m < -50)).mean():.6f} "
             f"min5={vals} coords={coords}"
         )
 
@@ -65,7 +73,7 @@ def run_check(master_dir: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Audit Roman WFI band masters for NaNs and sentinels.")
+    parser = argparse.ArgumentParser(description="Audit Roman WFI band masters for NaNs, sentinels, and provenance.")
     parser.add_argument("--masters-dir", type=Path, default=None, help="Directory with band masters")
     parser.add_argument("--no-gui", action="store_true", help="Disable folder picker popup")
     args = parser.parse_args()

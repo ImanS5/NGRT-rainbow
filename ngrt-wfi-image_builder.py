@@ -33,25 +33,6 @@ DARK_THEME = {
     "btn_hover": "#232b36",
 }
 
-# Approximate CIE 1931 XYZ (D65) -> linear RGB matrices for selectable target spaces
-XYZ_TO_RGB_MATRICES: dict[str, np.ndarray] = {
-    "srgb": np.array([
-        [3.2404542, -1.5371385, -0.4985314],
-        [-0.9692660, 1.8760108, 0.0415560],
-        [0.0556434, -0.2040259, 1.0572252],
-    ], dtype=np.float64),
-    "display_p3": np.array([
-        [2.4934969, -0.9313836, -0.4027108],
-        [-0.8294890, 1.7626641, 0.0236247],
-        [0.0358458, -0.0761724, 0.9568845],
-    ], dtype=np.float64),
-    "rec2020": np.array([
-        [1.7166512, -0.3556708, -0.2533663],
-        [-0.6666844, 1.6164812, 0.0157685],
-        [0.0176399, -0.0427706, 0.9421031],
-    ], dtype=np.float64),
-}
-
 
 def next_available_path(directory: Path, stem: str, ext: str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
@@ -112,11 +93,12 @@ def resolve_viewer_dirs(
 def heal_and_bg(arr: np.ndarray, max_dist: float = 12.0, halo_sigma: float = 16.0) -> np.ndarray:
     a = np.asarray(arr, dtype=np.float32)
     mask = ~np.isfinite(a)
-    if np.any(mask) and np.any(~mask):
+    valid_mask = ~mask
+    if np.any(mask) and np.any(valid_mask):
         dist, idx = distance_transform_edt(mask, return_indices=True)
         nearest = a[tuple(idx)]
         halo = gaussian_filter(
-            np.where(np.isfinite(a), np.maximum(a, 0.0), 0.0),
+            np.where(valid_mask, np.maximum(a, 0.0), 0.0),
             sigma=halo_sigma,
         )
         a = np.where(mask & (dist > max_dist), halo, nearest)
@@ -135,32 +117,33 @@ def compute_scale(arr: np.ndarray) -> float:
     return float(max(1.4826 * mad * 4.0, p99 * 0.05, 1e-3))
 
 
-def cie_band_rgb(
+def spectral_band_rgb(
     lam_um: float,
     width_um: float,
     color_space: str = "srgb",
     width_desat: float = 0.35,
 ) -> np.ndarray:
     """
-    False-color chromaticity mapping for Roman WFI bands: anchors short-wave
-    optical bands toward blue/violet, spreads NIR bands across cyan/green/amber/
-    red-magenta instead of piling all IR bands onto the R channel, then converts
-    through the selected CIE XYZ -> linear RGB matrix.
+    Monotonic wavelength-to-RGB chromatic mapping matching Roman WFI effective-area
+    ordering: short optical bands (F062/F087) -> blue/violet, mid NIR (F106-F158)
+    -> cyan/green/amber, long IR (F184/F213) -> orange/red. Avoids synthetic XYZ
+    clip-and-renormalize inversion.
     """
     t = float(np.clip((lam_um - 0.62) / (2.13 - 0.62), 0.0, 1.0))
-    # CIE-inspired hue trajectory across chromaticity (blue-violet -> cyan -> green -> amber -> magenta-red)
-    x_cie = 0.16 + 0.54 * (t ** 1.15)
-    y_cie = 0.08 + 0.62 * np.exp(-0.5 * ((t - 0.42) / 0.24) ** 2) + 0.20 * (t ** 2)
-    y_safe = max(y_cie, 1e-4)
-    xyz = np.array([x_cie / y_safe, 1.0, (1.0 - x_cie - y_cie) / y_safe], dtype=np.float64)
 
-    mat = XYZ_TO_RGB_MATRICES.get(color_space, XYZ_TO_RGB_MATRICES["srgb"])
-    rgb = np.maximum(mat @ xyz, 0.0)
-    # Balance per-channel peak so IR-heavy subsets don't collapse to pure red
-    rgb /= max(float(rgb.sum()) / 1.4, 1e-6)
-    rgb = np.clip(rgb, 0.0, 1.5)
+    r = np.clip((t - 0.34) / 0.52, 0.0, 1.0) ** 0.85 + 0.16 * np.exp(-0.5 * ((t - 0.0) / 0.16) ** 2)
+    g = np.exp(-0.5 * ((t - 0.50) / 0.24) ** 2)
+    b = np.exp(-0.5 * ((t - 0.10) / 0.22) ** 2)
+
+    rgb = np.array([r, g, b], dtype=np.float64)
     rgb /= max(float(rgb.max()), 1e-6)
 
+    if color_space == "display_p3":
+        rgb *= np.array([1.05, 0.99, 1.02], dtype=np.float64)
+    elif color_space == "rec2020":
+        rgb *= np.array([1.10, 1.00, 0.95], dtype=np.float64)
+
+    rgb /= max(float(rgb.max()), 1e-6)
     bw = float(np.clip((width_um - 0.30) / 0.90, 0.0, 1.0)) * width_desat
     return (1.0 - bw) * rgb + bw * np.ones(3, dtype=np.float64)
 
@@ -197,7 +180,6 @@ def stretch_band(
         gamma = float(np.clip(3.0 / max(soft, 0.2), 0.30, 3.0))
         y = np.power(x, gamma)
     elif mode == "asinh":
-        # Compress high-dynamic-range inputs softly before the asinh knee
         xn = x / (1.0 + 0.15 * x)
         k = max(float(soft), 0.2)
         y = np.arcsinh(xn * k) / np.arcsinh(k)
@@ -272,12 +254,15 @@ def launch_viewer(
     color_space: str = "srgb",
 ) -> None:
     raw_bands: dict[str, np.ndarray] = {}
+    valid_footprints: list[np.ndarray] = []
     scales: dict[str, float] = {}
 
     for band in BAND_SPECS:
         path = masters_dir / f"roman_{band}_master.fits"
         if path.exists():
-            arr = heal_and_bg(fits.getdata(path))
+            raw_data = np.asarray(fits.getdata(path), dtype=np.float32)
+            valid_footprints.append(np.isfinite(raw_data) & (raw_data != 0.0))
+            arr = heal_and_bg(raw_data)
             raw_bands[band] = arr
             scales[band] = compute_scale(arr)
 
@@ -285,12 +270,14 @@ def launch_viewer(
     if not present:
         raise FileNotFoundError(f"No roman_<BAND>_master.fits files found in {masters_dir}")
 
+    combined_valid = np.logical_or.reduce(valid_footprints) if valid_footprints else np.ones_like(next(iter(raw_bands.values())), dtype=bool)
     preview_bands = {b: raw_bands[b][::subsample, ::subsample] for b in present}
+    preview_valid = combined_valid[::subsample, ::subsample]
     active_space = {"name": color_space if color_space in COLOR_SPACES else "srgb"}
 
     def build_colors(space_name: str) -> dict[str, np.ndarray]:
         return {
-            b: cie_band_rgb(
+            b: spectral_band_rgb(
                 BAND_SPECS[b]["lam"],
                 BAND_SPECS[b]["width"],
                 color_space=space_name,
@@ -361,8 +348,8 @@ def launch_viewer(
             return np.clip(rolled, 0.0, 2.0).astype(np.float32)
         return np.clip(scaled, 0.0, 2.0).astype(np.float32)
 
-    fig = plt.figure(figsize=(15.5, 9.2))
-    ax = fig.add_axes([0.02, 0.06, 0.58, 0.90])
+    fig = plt.figure(figsize=(16.5, 9.4))
+    ax = fig.add_axes([0.02, 0.06, 0.55, 0.90])
 
     init_params = {
         b: (BAND_SPECS[b]["gain"], BAND_SPECS[b]["lift"], BAND_SPECS[b]["soft"])
@@ -374,16 +361,30 @@ def launch_viewer(
     artist = ax.imshow(np.clip(frame0, 0.0, 1.0), aspect="equal")
     ax.axis("off")
 
-    ctrl_x = 0.63
-    rax = fig.add_axes([ctrl_x, 0.80, 0.10, 0.16])
+    def fit_to_footprint(_event=None):
+        ys, xs = np.where(preview_valid | (frame0.max(axis=-1) > 1e-4))
+        if ys.size == 0 or xs.size == 0:
+            return
+        y0, y1 = int(ys.min()), int(ys.max())
+        x0, x1 = int(xs.min()), int(xs.max())
+        pad_y = max(int(0.03 * (y1 - y0 + 1)), 4)
+        pad_x = max(int(0.03 * (x1 - x0 + 1)), 4)
+        ax.set_xlim(max(0, x0 - pad_x), min(frame0.shape[1], x1 + pad_x))
+        ax.set_ylim(min(frame0.shape[0], y1 + pad_y), max(0, y0 - pad_y))
+        fig.canvas.draw_idle()
+
+    fit_to_footprint()
+
+    ctrl_x = 0.595
+    rax = fig.add_axes([ctrl_x, 0.80, 0.095, 0.16])
     radio_mode = RadioButtons(rax, STRETCH_MODES, active=0)
 
-    cax_space = fig.add_axes([ctrl_x + 0.11, 0.85, 0.10, 0.11])
+    cax_space = fig.add_axes([ctrl_x + 0.105, 0.85, 0.095, 0.11])
     radio_space = RadioButtons(cax_space, COLOR_SPACES, active=COLOR_SPACES.index(active_space["name"]))
 
-    chk_ax = fig.add_axes([ctrl_x + 0.22, 0.85, 0.13, 0.11])
+    chk_ax = fig.add_axes([ctrl_x + 0.21, 0.85, 0.135, 0.11])
     checks = CheckButtons(chk_ax, ["Auto Norm", "Soft Roll"], [True, True])
-    mode_badge = fig.text(ctrl_x + 0.11, 0.805, f"mode: linear + roll ({active_space['name']})", color=DARK_THEME["accent"], fontsize=9)
+    mode_badge = fig.text(ctrl_x + 0.105, 0.805, f"mode: linear + roll ({active_space['name']})", color=DARK_THEME["accent"], fontsize=9)
 
     sliders = {}
     slider_steps: dict[Slider, float] = {}
@@ -393,22 +394,22 @@ def launch_viewer(
     for i, b in enumerate(present):
         y = top_y - i * (row_h + gap)
         spec = BAND_SPECS[b]
-        sg = Slider(fig.add_axes([ctrl_x + 0.06, y, 0.09, row_h]), f"{b}", 0.0, 2.5, valinit=spec["gain"], valfmt="%.3f")
-        sl = Slider(fig.add_axes([ctrl_x + 0.19, y, 0.07, row_h]), "lift", -1.0, 3.0, valinit=spec["lift"], valfmt="%.3f")
-        ss = Slider(fig.add_axes([ctrl_x + 0.29, y, 0.065, row_h]), "crv", 0.2, 12.0, valinit=spec["soft"], valfmt="%.3f")
+        sg = Slider(fig.add_axes([ctrl_x + 0.055, y, 0.082, row_h]), f"{b}", 0.0, 2.5, valinit=spec["gain"], valfmt="%.3f")
+        sl = Slider(fig.add_axes([ctrl_x + 0.175, y, 0.062, row_h]), "lift", -1.0, 3.0, valinit=spec["lift"], valfmt="%.3f")
+        ss = Slider(fig.add_axes([ctrl_x + 0.275, y, 0.062, row_h]), "crv", 0.2, 12.0, valinit=spec["soft"], valfmt="%.3f")
         sliders[b] = (sg, sl, ss)
         slider_steps[sg] = 0.025
         slider_steps[sl] = 0.025
         slider_steps[ss] = 0.05
 
     base_y = 0.26
-    s_shelf = Slider(fig.add_axes([ctrl_x + 0.09, base_y, 0.26, row_h]), "F146 shelf", 0.0, 1.0, valinit=0.5)
-    s_smix = Slider(fig.add_axes([ctrl_x + 0.09, base_y - 0.036, 0.26, row_h]), "shelf mix", 0.0, 1.0, valinit=0.65)
-    s_luma = Slider(fig.add_axes([ctrl_x + 0.09, base_y - 0.072, 0.26, row_h]), "F146 luma", 0.0, 0.8, valinit=0.25)
-    s_ev = Slider(fig.add_axes([ctrl_x + 0.09, base_y - 0.108, 0.11, row_h]), "EV", -3.0, 3.0, valinit=0.0)
-    s_norm = Slider(fig.add_axes([ctrl_x + 0.245, base_y - 0.108, 0.105, row_h]), "norm%", 98.0, 99.99, valinit=99.95)
-    s_mid = Slider(fig.add_axes([ctrl_x + 0.09, base_y - 0.144, 0.11, row_h]), "MTF mid", 0.02, 0.90, valinit=0.25)
-    s_ghs = Slider(fig.add_axes([ctrl_x + 0.245, base_y - 0.144, 0.105, row_h]), "GHS b", 0.1, 8.0, valinit=1.5)
+    s_shelf = Slider(fig.add_axes([ctrl_x + 0.085, base_y, 0.27, row_h]), "F146 shelf", 0.0, 1.0, valinit=0.5)
+    s_smix = Slider(fig.add_axes([ctrl_x + 0.085, base_y - 0.036, 0.27, row_h]), "shelf mix", 0.0, 1.0, valinit=0.65)
+    s_luma = Slider(fig.add_axes([ctrl_x + 0.085, base_y - 0.072, 0.27, row_h]), "F146 luma", 0.0, 0.8, valinit=0.25)
+    s_ev = Slider(fig.add_axes([ctrl_x + 0.085, base_y - 0.108, 0.11, row_h]), "EV", -3.0, 3.0, valinit=0.0)
+    s_norm = Slider(fig.add_axes([ctrl_x + 0.245, base_y - 0.108, 0.11, row_h]), "norm%", 98.0, 99.99, valinit=99.95)
+    s_mid = Slider(fig.add_axes([ctrl_x + 0.085, base_y - 0.144, 0.11, row_h]), "MTF mid", 0.02, 0.90, valinit=0.25)
+    s_ghs = Slider(fig.add_axes([ctrl_x + 0.245, base_y - 0.144, 0.11, row_h]), "GHS b", 0.1, 8.0, valinit=1.5)
 
     for sl, step in (
         (s_shelf, 0.02),
@@ -421,9 +422,10 @@ def launch_viewer(
     ):
         slider_steps[sl] = step
 
-    btn_lock = Button(fig.add_axes([ctrl_x, 0.025, 0.10, 0.042]), "Re-Norm")
-    btn_reset = Button(fig.add_axes([ctrl_x + 0.12, 0.025, 0.10, 0.042]), "Reset")
-    btn_exp = Button(fig.add_axes([ctrl_x + 0.24, 0.025, 0.11, 0.042]), "Export f32")
+    btn_lock = Button(fig.add_axes([ctrl_x, 0.025, 0.082, 0.042]), "Re-Norm")
+    btn_fit = Button(fig.add_axes([ctrl_x + 0.09, 0.025, 0.082, 0.042]), "Fit Crop")
+    btn_reset = Button(fig.add_axes([ctrl_x + 0.18, 0.025, 0.082, 0.042]), "Reset")
+    btn_exp = Button(fig.add_axes([ctrl_x + 0.27, 0.025, 0.105, 0.042]), "Export f32")
 
     timer = fig.canvas.new_timer(interval=50)
     timer.single_shot = True
@@ -522,6 +524,7 @@ def launch_viewer(
         s_ghs.set_val(1.5)
         locked_denom["value"] = None
         render_now()
+        fit_to_footprint()
 
     def on_export(_event):
         mode = radio_mode.value_selected
@@ -568,6 +571,7 @@ def launch_viewer(
             print("tifffile export failed:", e)
 
     btn_lock.on_clicked(on_renorm)
+    btn_fit.on_clicked(fit_to_footprint)
     btn_reset.on_clicked(on_reset)
     btn_exp.on_clicked(on_export)
 
@@ -581,7 +585,7 @@ def launch_viewer(
             "sliders": all_sliders,
             "radios": [radio_mode, radio_space],
             "checks": [checks],
-            "buttons": [btn_lock, btn_reset, btn_exp],
+            "buttons": [btn_lock, btn_fit, btn_reset, btn_exp],
         },
     )
     sync_mode_colors("linear")
