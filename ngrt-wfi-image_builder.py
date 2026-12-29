@@ -246,6 +246,32 @@ def apply_dark_theme(fig, ax, controls) -> None:
         button.hovercolor = t["btn_hover"]
 
 
+def apply_frame_preset(preset: str, valid_mask: np.ndarray, ax, fig) -> None:
+    ys, xs = np.where(valid_mask)
+    if ys.size == 0 or xs.size == 0:
+        return
+    y0, y1 = int(ys.min()), int(ys.max())
+    x0, x1 = int(xs.min()), int(xs.max())
+    cx = 0.5 * (x0 + x1)
+    cy = 0.5 * (y0 + y1)
+    h, w = valid_mask.shape
+
+    if preset == "square":
+        side = max(y1 - y0 + 1, x1 - x0 + 1)
+        hx = hy = 0.5 * side
+    elif preset == "horiz_2x1":
+        w_box = max(x1 - x0 + 1, 2 * (y1 - y0 + 1))
+        hx = 0.5 * w_box
+        hy = 0.25 * w_box
+    else:  # "fit"
+        hx = 0.5 * (x1 - x0 + 1) * 1.03
+        hy = 0.5 * (y1 - y0 + 1) * 1.03
+
+    ax.set_xlim(max(0.0, cx - hx), min(float(w), cx + hx))
+    ax.set_ylim(min(float(h), cy + hy), max(0.0, cy - hy))
+    fig.canvas.draw_idle()
+
+
 def launch_viewer(
     masters_dir: Path,
     out_dir: Path,
@@ -270,7 +296,11 @@ def launch_viewer(
     if not present:
         raise FileNotFoundError(f"No roman_<BAND>_master.fits files found in {masters_dir}")
 
-    combined_valid = np.logical_or.reduce(valid_footprints) if valid_footprints else np.ones_like(next(iter(raw_bands.values())), dtype=bool)
+    combined_valid = (
+        np.logical_or.reduce(valid_footprints)
+        if valid_footprints
+        else np.ones_like(next(iter(raw_bands.values())), dtype=bool)
+    )
     preview_bands = {b: raw_bands[b][::subsample, ::subsample] for b in present}
     preview_valid = combined_valid[::subsample, ::subsample]
     active_space = {"name": color_space if color_space in COLOR_SPACES else "srgb"}
@@ -362,16 +392,8 @@ def launch_viewer(
     ax.axis("off")
 
     def fit_to_footprint(_event=None):
-        ys, xs = np.where(preview_valid | (frame0.max(axis=-1) > 1e-4))
-        if ys.size == 0 or xs.size == 0:
-            return
-        y0, y1 = int(ys.min()), int(ys.max())
-        x0, x1 = int(xs.min()), int(xs.max())
-        pad_y = max(int(0.03 * (y1 - y0 + 1)), 4)
-        pad_x = max(int(0.03 * (x1 - x0 + 1)), 4)
-        ax.set_xlim(max(0, x0 - pad_x), min(frame0.shape[1], x1 + pad_x))
-        ax.set_ylim(min(frame0.shape[0], y1 + pad_y), max(0, y0 - pad_y))
-        fig.canvas.draw_idle()
+        mask = preview_valid | (frame0.max(axis=-1) > 1e-4)
+        apply_frame_preset("fit", mask, ax, fig)
 
     fit_to_footprint()
 
@@ -384,7 +406,13 @@ def launch_viewer(
 
     chk_ax = fig.add_axes([ctrl_x + 0.21, 0.85, 0.135, 0.11])
     checks = CheckButtons(chk_ax, ["Auto Norm", "Soft Roll"], [True, True])
-    mode_badge = fig.text(ctrl_x + 0.105, 0.805, f"mode: linear + roll ({active_space['name']})", color=DARK_THEME["accent"], fontsize=9)
+    mode_badge = fig.text(
+        ctrl_x + 0.105,
+        0.785,
+        f"mode: linear + roll ({active_space['name']})",
+        color=DARK_THEME["accent"],
+        fontsize=9,
+    )
 
     sliders = {}
     slider_steps: dict[Slider, float] = {}
@@ -424,8 +452,10 @@ def launch_viewer(
 
     btn_lock = Button(fig.add_axes([ctrl_x, 0.025, 0.082, 0.042]), "Re-Norm")
     btn_fit = Button(fig.add_axes([ctrl_x + 0.09, 0.025, 0.082, 0.042]), "Fit Crop")
-    btn_reset = Button(fig.add_axes([ctrl_x + 0.18, 0.025, 0.082, 0.042]), "Reset")
-    btn_exp = Button(fig.add_axes([ctrl_x + 0.27, 0.025, 0.105, 0.042]), "Export f32")
+    btn_sq = Button(fig.add_axes([ctrl_x + 0.18, 0.025, 0.082, 0.042]), "1:1 Crop")
+    btn_2x1 = Button(fig.add_axes([ctrl_x + 0.27, 0.025, 0.082, 0.042]), "2:1 Crop")
+    btn_reset = Button(fig.add_axes([ctrl_x, 0.075, 0.12, 0.040]), "Reset")
+    btn_exp = Button(fig.add_axes([ctrl_x + 0.135, 0.075, 0.217, 0.040]), "Export f32")
 
     timer = fig.canvas.new_timer(interval=50)
     timer.single_shot = True
@@ -572,6 +602,8 @@ def launch_viewer(
 
     btn_lock.on_clicked(on_renorm)
     btn_fit.on_clicked(fit_to_footprint)
+    btn_sq.on_clicked(lambda _e: apply_frame_preset("square", preview_valid, ax, fig))
+    btn_2x1.on_clicked(lambda _e: apply_frame_preset("horiz_2x1", preview_valid, ax, fig))
     btn_reset.on_clicked(on_reset)
     btn_exp.on_clicked(on_export)
 
@@ -585,7 +617,7 @@ def launch_viewer(
             "sliders": all_sliders,
             "radios": [radio_mode, radio_space],
             "checks": [checks],
-            "buttons": [btn_lock, btn_fit, btn_reset, btn_exp],
+            "buttons": [btn_lock, btn_fit, btn_sq, btn_2x1, btn_reset, btn_exp],
         },
     )
     sync_mode_colors("linear")
