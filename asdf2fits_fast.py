@@ -5,7 +5,7 @@ from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
 import gc
-import hashlib
+from html.parser import HTMLParser
 import os
 from pathlib import Path
 import re
@@ -17,23 +17,11 @@ from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.wcs import WCS
 import numpy as np
+import pandas as pd
 from reproject import reproject_interp
 import roman_datamodels as rdm
 
 KNOWN_BANDS = {"F062", "F087", "F106", "F129", "F146", "F158", "F184", "F213"}
-
-
-@dataclass
-class TileRecord:
-    path: Path
-    band: str
-    product_kind: str
-    skycell: str
-    shape: tuple[int, int]
-    data: np.ndarray
-    weight: np.ndarray
-    wcs: object | None
-    digest: str
 
 
 @dataclass
@@ -46,60 +34,159 @@ class CanvasPrior:
     dec_max: float
 
 
-def _meta_get(meta: object, *keys: str) -> object:
-    cur = meta
-    for key in keys:
-        if cur is None:
-            return None
-        if isinstance(cur, dict):
-            cur = cur.get(key)
-        else:
-            cur = getattr(cur, key, None)
-    return cur
+class _ManifestURIParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.uris: list[str] = []
+        self._in_td = False
+        self._buf: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "td":
+            self._in_td = True
+            self._buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "td" and self._in_td:
+            text = "".join(self._buf).strip()
+            if text.startswith("mast:"):
+                self.uris.append(text)
+            self._in_td = False
 
 
-def _classify_product_kind(path: Path) -> str:
-    stem = path.stem.lower()
-    if stem.endswith("_wcs"):
+def parse_manifest_uris(manifest_path: Path) -> list[str]:
+    parser = _ManifestURIParser()
+    parser.feed(manifest_path.read_text(encoding="utf-8", errors="replace"))
+    return parser.uris
+
+
+def _classify_uri_or_path(name: str) -> str:
+    low = name.lower()
+    if low.endswith(("_preview.png", "_thumb.png", ".jpg", ".jpeg", ".png")):
+        return "preview"
+    if low.endswith("_wcs.asdf"):
         return "wcs"
-    if stem.endswith("_coadd"):
+    if low.endswith("_coadd.asdf"):
         return "coadd"
-    if stem.endswith("_cal"):
+    if low.endswith("_cal.asdf"):
         return "cal"
+    if low.endswith("_asn.json"):
+        return "asn"
     return "other"
 
 
-def _select_product_files(files: list[Path], product_kind: str) -> list[Path]:
-    classified = {p: _classify_product_kind(p) for p in files}
-    usable = [p for p, k in classified.items() if k != "wcs"]
-    if product_kind == "all":
-        return usable
-    if product_kind != "auto":
-        return [p for p in usable if classified[p] == product_kind]
-    coadds = [p for p in usable if classified[p] == "coadd"]
-    cals = [p for p in usable if classified[p] == "cal"]
-    if coadds and cals:
-        print(
-            f"[ingest] auto product filter: keeping {len(coadds)} coadd, skipping {len(cals)} cal "
-            "(use --product-kind cal or all to override)."
-        )
-        return coadds
-    return usable
+def _extract_band_from_name(name: str) -> str:
+    m = re.search(r"_(f(?:062|087|106|129|146|158|184|213))(?:_|\.|$)", name, re.I)
+    return m.group(1).upper() if m else "UNK"
 
 
-def _extract_skycell_from_name(path: Path) -> str:
-    for part in path.stem.split("_"):
+def _extract_skycell_from_name(name: str) -> str:
+    stem = Path(name).stem
+    for part in stem.split("_"):
         if "m" in part and ("x" in part or "y" in part):
             return part
     return "unknown"
 
 
-def _file_digest(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()[:16]
+def _skycell_sort_key(path: Path) -> tuple[str, int, int, str]:
+    sc = _extract_skycell_from_name(path.name)
+    m = re.search(r"x(\d+)y(\d+)", sc)
+    xi = int(m.group(1)) if m else 10**9
+    yi = int(m.group(2)) if m else 10**9
+    region = sc.split("x")[0]
+    return (region, yi, xi, path.name)
+
+
+def load_footprints_order(footprints_csv: Path | None) -> dict[str, tuple[float, float, str]]:
+    """Return {fileSetName: (dec, ra, s_region)} from MAST Footprints-selection.csv."""
+    if footprints_csv is None or not footprints_csv.exists():
+        return {}
+    df = pd.read_csv(footprints_csv, sep=";")
+    out: dict[str, tuple[float, float, str]] = {}
+    for row in df.itertuples(index=False):
+        fs = getattr(row, "fileSetName", None)
+        if not fs:
+            continue
+        ra = float(getattr(row, "ra", 0.0) or 0.0)
+        dec = float(getattr(row, "dec", 0.0) or 0.0)
+        s_reg = str(getattr(row, "s_region", "") or "")
+        out[str(fs)] = (dec, ra, s_reg)
+    return out
+
+
+def fetch_from_mast(
+    uris: list[str],
+    cache_dir: Path,
+    product_kind: str = "auto",
+    bands: set[str] | None = None,
+    include_previews: bool = False,
+    fetch_workers: int = 8,
+    skip_existing: bool = True,
+) -> list[Path]:
+    """Download selected mast:roman_wfi/... URIs into cache_dir using astroquery.mast."""
+    filtered: list[str] = []
+    for uri in uris:
+        kind = _classify_uri_or_path(uri)
+        if kind == "preview" and not include_previews:
+            continue
+        if kind == "wcs":
+            continue
+        if product_kind == "coadd" and kind not in ("coadd", "asn"):
+            continue
+        if product_kind == "cal" and kind not in ("cal", "asn"):
+            continue
+        if product_kind == "auto":
+            has_coadd = any(_classify_uri_or_path(u) == "coadd" for u in uris)
+            if has_coadd and kind == "cal":
+                continue
+        band = _extract_band_from_name(uri)
+        if bands and band != "UNK" and band not in bands:
+            continue
+        filtered.append(uri)
+
+    if not filtered:
+        return []
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    local_targets: dict[str, Path] = {}
+    to_download: list[str] = []
+    for uri in filtered:
+        rel = uri.split("/", 1)[1] if "/" in uri else uri.replace(":", "_")
+        dest = cache_dir / rel
+        local_targets[uri] = dest
+        if skip_existing and dest.exists() and dest.stat().st_size > 0:
+            continue
+        to_download.append(uri)
+
+    if to_download:
+        try:
+            from astroquery.mast import Mast
+        except ImportError as exc:
+            raise RuntimeError("Install astroquery (`pip install astroquery`) to fetch MAST URIs.") from exc
+
+        def _dl_one(uri: str) -> None:
+            dest = local_targets[uri]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            # Download single product via MAST data product service
+            Mast.download_file(uri, local_path=str(dest))
+
+        t0 = time.perf_counter()
+        workers = max(1, min(fetch_workers, len(to_download)))
+        print(f"[fetch] downloading {len(to_download)}/{len(filtered)} MAST files ({workers} threads)...")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(_dl_one, to_download))
+        print(f"[fetch] completed in {time.perf_counter() - t0:.1f}s")
+
+    return [p for p in local_targets.values() if p.suffix.lower() == ".asdf" and p.exists()]
+
+
+def _meta_get(meta: object, *keys: str) -> object:
+    cur = meta
+    for key in keys:
+        if cur is None:
+            return None
+        cur = cur.get(key) if isinstance(cur, dict) else getattr(cur, key, None)
+    return cur
 
 
 def _to_float32_array(obj: object) -> np.ndarray:
@@ -112,21 +199,30 @@ def _to_float32_array(obj: object) -> np.ndarray:
     return np.asarray(obj, dtype=np.float32)
 
 
-def _extract_band_from_tree(path: Path, roman_tree: object) -> str:
-    if isinstance(roman_tree, dict):
-        meta = roman_tree.get("meta")
-        opt = _meta_get(meta, "instrument", "optical_element")
-        if opt and str(opt).strip().upper() in KNOWN_BANDS:
-            return str(opt).strip().upper()
-    m = re.search(r"_(f(?:062|087|106|129|146|158|184|213))(?:_|\.|$)", path.stem, re.I)
-    return m.group(1).upper() if m else "UNK"
+def probe_tile_meta(path: Path) -> tuple[Path, str, str]:
+    """Fast metadata-only probe (avoids reading full pixel arrays during grouping)."""
+    band = _extract_band_from_name(path.name)
+    skycell = _extract_skycell_from_name(path.name)
+    if band != "UNK" and skycell != "unknown":
+        return path, band, skycell
+    try:
+        with asdf.open(path, memmap=True) as af:
+            r = af.tree.get("roman")
+            if isinstance(r, dict):
+                meta = r.get("meta")
+                cand_b = str(_meta_get(meta, "instrument", "optical_element") or "").strip().upper()
+                if cand_b in KNOWN_BANDS:
+                    band = cand_b
+                cand_s = _meta_get(meta, "wcsinfo", "skycell") or _meta_get(meta, "coadd_info", "skycell")
+                if cand_s:
+                    skycell = str(cand_s)
+    except Exception:
+        pass
+    return path, band, skycell
 
 
-def load_tile(path: Path, compute_digest: bool = True) -> TileRecord | None:
-    product_kind = _classify_product_kind(path)
+def load_tile_arrays(path: Path) -> tuple[np.ndarray, np.ndarray, object | None] | None:
     wcs_obj = None
-    band = "UNK"
-    skycell = "unknown"
     data = None
     weight = None
 
@@ -134,16 +230,6 @@ def load_tile(path: Path, compute_digest: bool = True) -> TileRecord | None:
         with rdm.open(path) as model:
             meta = getattr(model, "meta", None)
             wcs_obj = _meta_get(meta, "wcs")
-            cand_band = str(_meta_get(meta, "instrument", "optical_element") or "").strip().upper()
-            if cand_band in KNOWN_BANDS:
-                band = cand_band
-            cand_sky = (
-                _meta_get(meta, "wcsinfo", "skycell")
-                or _meta_get(meta, "coadd_info", "skycell")
-                or getattr(wcs_obj, "name", None)
-            )
-            if cand_sky:
-                skycell = str(cand_sky)
             raw_data = getattr(model, "data", None)
             raw_weight = getattr(model, "weight", None)
             if raw_data is not None:
@@ -153,16 +239,14 @@ def load_tile(path: Path, compute_digest: bool = True) -> TileRecord | None:
                     if raw_weight is not None
                     else np.ones_like(data, dtype=np.float32)
                 )
-    except Exception as exc:
-        print(f"  [WARN] rdm open failed for {path.name}: {exc}")
+    except Exception:
+        pass
 
-    if data is None or band == "UNK" or wcs_obj is None:
+    if data is None or wcs_obj is None:
         try:
             with asdf.open(path, memmap=False) as af:
                 r = af.tree.get("roman")
                 if isinstance(r, dict):
-                    if band == "UNK":
-                        band = _extract_band_from_tree(path, r)
                     meta = r.get("meta")
                     if wcs_obj is None:
                         wcs_obj = _meta_get(meta, "wcs")
@@ -174,13 +258,9 @@ def load_tile(path: Path, compute_digest: bool = True) -> TileRecord | None:
                             if raw_weight is not None
                             else np.ones_like(data, dtype=np.float32)
                         )
-        except Exception as exc:
-            print(f"  [WARN] asdf open failed for {path.name}: {exc}")
+        except Exception:
             if data is None:
                 return None
-
-    if skycell == "unknown":
-        skycell = _extract_skycell_from_name(path)
 
     if data is None or weight is None or data.ndim != 2 or weight.shape != data.shape:
         return None
@@ -190,20 +270,7 @@ def load_tile(path: Path, compute_digest: bool = True) -> TileRecord | None:
     data_clean = np.where(np.isfinite(data), data, np.float32(np.nan))
     if not np.any(weight_clean > 0.0):
         return None
-
-    st = path.stat()
-    digest = _file_digest(path) if compute_digest else f"{st.st_size}:{st.st_mtime_ns}"
-    return TileRecord(
-        path=path,
-        band=band,
-        product_kind=product_kind,
-        skycell=skycell,
-        shape=data.shape,
-        data=data_clean,
-        weight=weight_clean,
-        wcs=wcs_obj,
-        digest=digest,
-    )
+    return data_clean, weight_clean, wcs_obj
 
 
 def _footprint_sky(wcs_obj, shape: tuple[int, int]) -> SkyCoord | None:
@@ -228,23 +295,20 @@ def _footprint_sky(wcs_obj, shape: tuple[int, int]) -> SkyCoord | None:
 
 
 def build_union_wcs(
-    tiles: list[TileRecord],
+    footprints: list[SkyCoord],
     pixel_scale_arcsec: float = 0.11,
     prior: CanvasPrior | None = None,
 ) -> tuple[CanvasPrior | None, str]:
-    coords = [c for t in tiles if (c := _footprint_sky(t.wcs, t.shape)) is not None]
-    if not coords:
+    if not footprints:
         return None, "NONE"
-
-    ra_deg = np.concatenate([c.ra.deg for c in coords])
-    dec_deg = np.concatenate([c.dec.deg for c in coords])
+    ra_deg = np.concatenate([c.ra.deg for c in footprints])
+    dec_deg = np.concatenate([c.dec.deg for c in footprints])
     if (ra_deg.max() - ra_deg.min()) > 180.0:
         ra_deg = np.where(ra_deg > 180.0, ra_deg - 360.0, ra_deg)
 
     ra_min, ra_max = float(ra_deg.min()), float(ra_deg.max())
     dec_min, dec_max = float(dec_deg.min()), float(dec_deg.max())
 
-    # Reuse prior canvas only if all tiles lie inside it with a small margin; otherwise expand.
     margin = 0.02
     if prior is not None and (
         ra_min >= prior.ra_min - margin
@@ -296,11 +360,10 @@ def write_master(
     mode: str,
     src_root: str,
 ) -> None:
-    joined = ",".join(skycells)
     header["BAND"] = band
     header["NTILES"] = ntiles
     header["NSKYS"] = len(skycells)
-    header["SKYCELLS"] = joined[:68]
+    header["SKYCELLS"] = ",".join(skycells)[:68]
     header["SRCROOT"] = src_root[:68]
     header["MOSMODE"] = mode
     header["BUNIT"] = "unclipped_float32"
@@ -310,7 +373,7 @@ def write_master(
     fits.PrimaryHDU(cov.astype(np.float32), header=cov_hdr).writeto(cov_path, overwrite=True)
 
 
-def _process_band_with_prior(
+def _process_band_streaming(
     band: str,
     paths: list[Path],
     out_dir: Path,
@@ -320,22 +383,21 @@ def _process_band_with_prior(
     suffix: str,
     prior: CanvasPrior | None,
 ) -> tuple[str, CanvasPrior | None]:
-    tiles = [rec for p in paths if (rec := load_tile(p, compute_digest=False)) is not None]
-    if not tiles:
-        return f"{band}: no valid tiles", prior
+    skycells = sorted({_extract_skycell_from_name(p.name) for p in paths})
+    use_mosaic = (mode == "mosaic") or (mode == "auto" and (len(paths) > 1 or len(skycells) > 1))
 
-    skycells = sorted({t.skycell for t in tiles})
-    use_mosaic = (mode == "mosaic") or (mode == "auto" and (len(tiles) > 1 or len(skycells) > 1))
-
-    if not use_mosaic and len(tiles) == 1:
-        t = tiles[0]
-        master = np.where(t.weight > 0, t.data, np.nan).astype(np.float32)
-        hdr = t.wcs.to_fits().to_header() if (t.wcs is not None and hasattr(t.wcs, "to_fits")) else fits.Header()
+    if not use_mosaic and len(paths) == 1:
+        loaded = load_tile_arrays(paths[0])
+        if loaded is None:
+            return f"{band}: no valid tile", prior
+        data, weight, wcs_obj = loaded
+        master = np.where(weight > 0, data, np.nan).astype(np.float32)
+        hdr = wcs_obj.to_fits().to_header() if (wcs_obj is not None and hasattr(wcs_obj, "to_fits")) else fits.Header()
         write_master(
             out_dir / f"roman_{band}{suffix}_master.fits",
             out_dir / f"roman_{band}{suffix}_cov.fits",
             master,
-            t.weight,
+            weight,
             hdr,
             band,
             1,
@@ -345,11 +407,24 @@ def _process_band_with_prior(
         )
         return f"Wrote {band} [SINGLE_FRAME] shape={master.shape}", prior
 
-    canvas, layout_src = build_union_wcs(tiles, pixel_scale_arcsec=pixel_scale, prior=prior)
+    # First pass: collect lightweight footprints without retaining all pixel arrays
+    tile_meta: list[tuple[Path, SkyCoord | None]] = []
+    for p in paths:
+        loaded = load_tile_arrays(p)
+        if loaded is None:
+            continue
+        data, _, wcs_obj = loaded
+        tile_meta.append((p, _footprint_sky(wcs_obj, data.shape)))
+        del loaded
+
+    coords = [c for _, c in tile_meta if c is not None]
+    canvas, layout_src = build_union_wcs(coords, pixel_scale_arcsec=pixel_scale, prior=prior)
     if canvas is None:
         return f"{band}: no WCS prior", prior
+
     out_wcs, out_shape = canvas.wcs, canvas.shape
-    print(f"[mosaic] {band}: tiles={len(tiles)} skycells={skycells} out_shape={out_shape} ({layout_src})")
+    out_h, out_w = out_shape
+    print(f"[mosaic] {band}: tiles={len(tile_meta)} skycells={skycells} out_shape={out_shape} ({layout_src})")
 
     num = np.zeros(out_shape, dtype=np.float64)
     den = np.zeros(out_shape, dtype=np.float64)
@@ -357,36 +432,54 @@ def _process_band_with_prior(
     used_tiles = 0
     failed_wcs = 0
 
-    for idx, t in enumerate(tiles, start=1):
-        if t.wcs is None:
+    for idx, (p, fp) in enumerate(tile_meta, start=1):
+        loaded = load_tile_arrays(p)
+        if loaded is None:
+            continue
+        data, weight, wcs_obj = loaded
+        if wcs_obj is None:
             failed_wcs += 1
             continue
-        t0 = time.perf_counter()
-        d_proj, _ = reproject_interp((t.data, t.wcs), out_wcs, shape_out=out_shape)
-        pos = t.weight[t.weight > 0]
-        if pos.size > 0 and np.allclose(pos.min(), pos.max(), rtol=1e-6, atol=1e-9):
-            w_proj = np.where(np.isfinite(d_proj), np.float32(pos.max()), 0.0)
-        else:
-            w_proj, _ = reproject_interp((t.weight, t.wcs), out_wcs, shape_out=out_shape)
-            w_proj = np.where(np.isfinite(d_proj) & np.isfinite(w_proj) & (w_proj > 0), w_proj, 0.0)
 
-        active = w_proj > 0
-        if np.any(active):
-            ys, xs = np.nonzero(active)
-            y0, y1, x0, x1 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
-            d_sub = d_proj[y0:y1, x0:x1]
-            w_sub = w_proj[y0:y1, x0:x1]
-            num_sub, den_sub = num[y0:y1, x0:x1], den[y0:y1, x0:x1]
+        t0 = time.perf_counter()
+        # Crop output slice to tile footprint bounding box when available to cut reproject work
+        if fp is not None:
+            px, py = out_wcs.world_to_pixel(fp)
+            x0 = max(0, int(np.floor(np.nanmin(px))) - 8)
+            x1 = min(out_w, int(np.ceil(np.nanmax(px))) + 8)
+            y0 = max(0, int(np.floor(np.nanmin(py))) - 8)
+            y1 = min(out_h, int(np.ceil(np.nanmax(py))) + 8)
+        else:
+            x0, x1, y0, y1 = 0, out_w, 0, out_h
+
+        if x1 <= x0 or y1 <= y0:
+            continue
+
+        sub_wcs = out_wcs.slice((slice(y0, y1), slice(x0, x1)))
+        sub_shape = (y1 - y0, x1 - x0)
+
+        d_sub = reproject_interp((data, wcs_obj), sub_wcs, shape_out=sub_shape, return_footprint=False)
+        pos = weight[weight > 0]
+        if pos.size > 0 and np.allclose(pos.min(), pos.max(), rtol=1e-6, atol=1e-9):
+            w_sub = np.where(np.isfinite(d_sub), np.float32(pos.max()), 0.0)
+        else:
+            w_sub = reproject_interp((weight, wcs_obj), sub_wcs, shape_out=sub_shape, return_footprint=False)
+            w_sub = np.where(np.isfinite(d_sub) & np.isfinite(w_sub) & (w_sub > 0), w_sub, 0.0)
+
+        if np.any(w_sub > 0):
+            num_s = num[y0:y1, x0:x1]
+            den_s = den[y0:y1, x0:x1]
             if used_tiles > 0:
-                ref_sub = np.where(den_sub > 0, num_sub / np.maximum(den_sub, 1e-12), np.nan)
-                d_sub = d_sub - _overlap_offset_pair(ref_sub, den_sub, d_sub, w_sub)
+                ref_s = np.where(den_s > 0, num_s / np.maximum(den_s, 1e-12), np.nan)
+                d_sub = d_sub - _overlap_offset_pair(ref_s, den_s, d_sub, w_sub)
             ok = w_sub > 0
             num[y0:y1, x0:x1] += np.where(ok, d_sub * w_sub, 0.0)
             den[y0:y1, x0:x1] += w_sub
             cov[y0:y1, x0:x1] += w_sub
             used_tiles += 1
-        del d_proj, w_proj
-        print(f"  [{band} {idx}/{len(tiles)}] done in {time.perf_counter() - t0:.1f}s")
+
+        del data, weight, d_sub, w_sub
+        print(f"  [{band} {idx}/{len(tile_meta)}] done in {time.perf_counter() - t0:.1f}s")
 
     if used_tiles > 0 and failed_wcs == 0:
         master = np.where(den > 0, num / np.maximum(den, 1e-12), np.nan)
@@ -409,130 +502,137 @@ def _process_band_with_prior(
 
     del num, den, cov
     gc.collect()
-    return f"{band}: incomplete WCS ({failed_wcs}/{len(tiles)})", prior
+    return f"{band}: incomplete WCS ({failed_wcs}/{len(tile_meta)})", prior
 
 
 def _process_band_worker(args: tuple) -> str:
-    msg, _ = _process_band_with_prior(*args)
+    msg, _ = _process_band_streaming(*args)
     return msg
 
 
 def run_ingest(
-    root: Path,
+    root: Path | None,
     out_dir: Path,
+    manifest_html: Path | None = None,
+    footprints_csv: Path | None = None,
+    cache_dir: Path | None = None,
     mode: str = "auto",
     product_kind: str = "auto",
+    bands: set[str] | None = None,
     pixel_scale: float = 0.11,
-    dedup: bool = True,
+    include_previews: bool = False,
+    fetch_workers: int = 8,
     io_workers: int = 4,
     band_workers: int = 1,
 ) -> None:
-    print(f"[ingest] input_dir = {root.resolve()}")
-    print(f"[ingest] out_dir   = {out_dir.resolve()}")
+    t_start = time.perf_counter()
+    files: list[Path] = []
 
-    all_files = sorted(p for p in root.rglob("*.asdf") if p.is_file() and not p.name.startswith("."))
-    files = _select_product_files(all_files, product_kind=product_kind)
+    if manifest_html is not None:
+        uris = parse_manifest_uris(manifest_html)
+        dl_dir = cache_dir or (out_dir / "_mast_cache")
+        files.extend(
+            fetch_from_mast(
+                uris=uris,
+                cache_dir=dl_dir,
+                product_kind=product_kind,
+                bands=bands,
+                include_previews=include_previews,
+                fetch_workers=fetch_workers,
+            )
+        )
+
+    if root is not None and root.exists():
+        all_local = sorted(p for p in root.rglob("*.asdf") if p.is_file() and not p.name.startswith("."))
+        for p in all_local:
+            kind = _classify_uri_or_path(p.name)
+            if kind == "wcs":
+                continue
+            if product_kind == "coadd" and kind != "coadd":
+                continue
+            if product_kind == "cal" and kind != "cal":
+                continue
+            b = _extract_band_from_name(p.name)
+            if bands and b != "UNK" and b not in bands:
+                continue
+            files.append(p)
+
+    # Deduplicate by resolved path
+    files = sorted({p.resolve() for p in files})
     if not files:
-        print(f"No matching .asdf files under: {root}")
+        print("No matching .asdf files to mosaic.")
         return
-    suffix = "" if product_kind in ("auto", "coadd") else f"_{product_kind}"
 
-    quick_groups: dict[tuple[int, int], list[Path]] = defaultdict(list)
-    for p in files:
-        st = p.stat()
-        quick_groups[(st.st_size, st.st_mtime_ns)].append(p)
-    collision_paths = {p for grp in quick_groups.values() if len(grp) > 1 for p in grp}
-
+    fp_meta = load_footprints_order(footprints_csv)
     workers = max(1, min(io_workers, os.cpu_count() or 4, len(files)))
-    t0 = time.perf_counter()
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        records = list(pool.map(lambda p: load_tile(p, compute_digest=(dedup and p in collision_paths)), files))
+        probed = list(pool.map(probe_tile_meta, files))
 
-    seen_digests: set[str] = set()
-    by_band_paths: dict[str, list[Path]] = defaultdict(list)
-    for rec in records:
-        if rec is None or (dedup and rec.digest in seen_digests):
-            continue
-        seen_digests.add(rec.digest)
-        by_band_paths[rec.band].append(rec.path)
+    by_band: dict[str, list[Path]] = defaultdict(list)
+    for p, band, _ in probed:
+        by_band[band].append(p)
+
+    def _tile_order(p: Path) -> tuple:
+        stem = p.stem
+        # Match fileSetName prefix if present in Footprints-selection.csv
+        for fs_name, (dec, ra, _) in fp_meta.items():
+            if stem.startswith(fs_name):
+                return (0, dec, ra, p.name)
+        return (1, *_skycell_sort_key(p))
+
+    ordered_bands = sorted(by_band.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    for b in by_band:
+        by_band[b] = sorted(by_band[b], key=_tile_order)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    ordered = sorted(by_band_paths.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    suffix = "" if product_kind in ("auto", "coadd") else f"_{product_kind}"
+    root_name = manifest_html.stem if manifest_html else (root.name if root else "mast")
 
-    n_band_workers = max(1, min(band_workers, os.cpu_count() or 1, len(ordered)))
-    if n_band_workers > 1 and len(ordered) > 1:
-        tasks = [(b, ps, out_dir, mode, pixel_scale, root.name, suffix, None) for b, ps in ordered]
+    n_band_workers = max(1, min(band_workers, os.cpu_count() or 1, len(ordered_bands)))
+    if n_band_workers > 1 and len(ordered_bands) > 1:
+        tasks = [(b, by_band[b], out_dir, mode, pixel_scale, root_name, suffix, None) for b, _ in ordered_bands]
         with ProcessPoolExecutor(max_workers=n_band_workers) as pool:
             for msg in pool.map(_process_band_worker, tasks):
                 print(msg)
     else:
         prior: CanvasPrior | None = None
-        for b, ps in ordered:
-            msg, prior = _process_band_with_prior(b, ps, out_dir, mode, pixel_scale, root.name, suffix, prior)
+        for b, _ in ordered_bands:
+            msg, prior = _process_band_streaming(b, by_band[b], out_dir, mode, pixel_scale, root_name, suffix, prior)
             print(msg)
-    print(f"[ingest] finished in {time.perf_counter() - t0:.1f}s")
 
-
-def pick_directory(title: str, initial: Path | None = None) -> Path | None:
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        selected = filedialog.askdirectory(
-            title=title,
-            initialdir=str(initial) if initial and initial.exists() else None,
-        )
-        root.destroy()
-        return Path(selected) if selected else None
-    except Exception:
-        return None
-
-
-def resolve_dirs(input_dir: Path | None, out_dir: Path | None, use_gui: bool) -> tuple[Path, Path]:
-    if input_dir is None and use_gui:
-        input_dir = pick_directory("Select Roman WFI root folder (containing .asdf files)")
-    if input_dir is None:
-        raw = input("Enter Roman WFI input folder path: ").strip().strip('"')
-        if not raw:
-            raise SystemExit("No input directory selected.")
-        input_dir = Path(raw)
-
-    if out_dir is None and use_gui:
-        picked_out = pick_directory(
-            "Select output folder for band masters (Cancel = <input>/band_masters)",
-            initial=input_dir,
-        )
-        out_dir = picked_out if picked_out is not None else (input_dir / "band_masters")
-    elif out_dir is None:
-        out_dir = input_dir / "band_masters"
-
-    return input_dir, out_dir
+    print(f"[ingest] finished in {time.perf_counter() - t_start:.1f}s")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Roman WFI mosaic ingest with band-prior canvas reuse.")
-    parser.add_argument("--input-dir", type=Path, required=False, default=None)
-    parser.add_argument("--out-dir", type=Path, required=False, default=None)
+    parser = argparse.ArgumentParser(description="Fetch MAST Roman WFI files and stream-mosaic into FITS.")
+    parser.add_argument("--manifest-html", type=Path, default=None)
+    parser.add_argument("--footprints-csv", type=Path, default=None)
+    parser.add_argument("--cache-dir", type=Path, default=None)
+    parser.add_argument("--input-dir", type=Path, default=None)
+    parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--mode", choices=("auto", "single", "mosaic"), default="auto")
-    parser.add_argument("--product-kind", choices=("auto", "coadd", "cal", "all"), default="auto")
+    parser.add_argument("--product-kind", choices=("auto", "coadd", "cal"), default="auto")
+    parser.add_argument("--bands", type=str, default=None, help="Comma-separated bands, e.g. F062,F106,F146,F213")
     parser.add_argument("--pixel-scale", type=float, default=0.11)
+    parser.add_argument("--include-previews", action="store_true")
+    parser.add_argument("--fetch-workers", type=int, default=8)
     parser.add_argument("--io-workers", type=int, default=4)
     parser.add_argument("--band-workers", type=int, default=1)
-    parser.add_argument("--no-dedup", action="store_true")
-    parser.add_argument("--no-gui", action="store_true")
     args = parser.parse_args()
 
-    input_dir, out_dir = resolve_dirs(args.input_dir, args.out_dir, use_gui=not args.no_gui)
+    bands = {b.strip().upper() for b in args.bands.split(",") if b.strip()} if args.bands else None
     run_ingest(
-        input_dir,
-        out_dir,
+        root=args.input_dir,
+        out_dir=args.out_dir,
+        manifest_html=args.manifest_html,
+        footprints_csv=args.footprints_csv,
+        cache_dir=args.cache_dir,
         mode=args.mode,
         product_kind=args.product_kind,
+        bands=bands,
         pixel_scale=args.pixel_scale,
-        dedup=not args.no_dedup,
+        include_previews=args.include_previews,
+        fetch_workers=args.fetch_workers,
         io_workers=args.io_workers,
         band_workers=args.band_workers,
     )
