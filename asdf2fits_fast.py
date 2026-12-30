@@ -2,19 +2,14 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
 import gc
 import hashlib
-import inspect
-import json
 import os
 from pathlib import Path
 import re
 import time
-import traceback
-from urllib.error import URLError
-from urllib.request import urlopen
 
 import asdf
 import astropy.units as u
@@ -25,54 +20,19 @@ import numpy as np
 from reproject import reproject_interp
 import roman_datamodels as rdm
 
-try:
-    import psutil
-except ImportError:
-    psutil = None
-
 KNOWN_BANDS = {"F062", "F087", "F106", "F129", "F146", "F158", "F184", "F213"}
-_REPROJ_PARAMS = set(inspect.signature(reproject_interp).parameters)
-_ORDER_TO_INT = {
-    "nearest": 0,
-    "bilinear": 1,
-    "biquadratic": 2,
-    "bicubic": 3,
-}
 
 
 @dataclass
 class TileRecord:
     path: Path
     band: str
-    product_kind: str
     skycell: str
     shape: tuple[int, int]
     data: np.ndarray
     weight: np.ndarray
     wcs: object | None
     digest: str
-
-
-def detect_system_resources(
-    max_workers: int | None = None,
-    ram_fraction: float = 0.65,
-) -> tuple[int, int, str]:
-    cpu_count = os.cpu_count() or 4
-    if max_workers is None or max_workers <= 0:
-        workers = max(1, min(cpu_count - 2 if cpu_count > 4 else cpu_count, 16))
-    else:
-        workers = max(1, min(int(max_workers), cpu_count))
-
-    if psutil is not None:
-        vm = psutil.virtual_memory()
-        avail_bytes = int(vm.available)
-        budget_bytes = int(max(512 * 1024**2, avail_bytes * ram_fraction))
-        ram_info = f"{vm.available / 1024**3:.1f}/{vm.total / 1024**3:.1f} GB avail"
-    else:
-        budget_bytes = int(4 * 1024**3)
-        ram_info = "unknown (install psutil for dynamic RAM budgeting)"
-
-    return workers, budget_bytes, ram_info
 
 
 def _meta_get(meta: object, *keys: str) -> object:
@@ -85,17 +45,6 @@ def _meta_get(meta: object, *keys: str) -> object:
         else:
             cur = getattr(cur, key, None)
     return cur
-
-
-def _classify_product_kind(path: Path) -> str:
-    stem = path.stem.lower()
-    if stem.endswith("_wcs"):
-        return "wcs"
-    if stem.endswith("_coadd"):
-        return "coadd"
-    if stem.endswith("_cal"):
-        return "cal"
-    return "other"
 
 
 def _extract_skycell_from_name(path: Path) -> str:
@@ -133,8 +82,16 @@ def _extract_band_from_tree(path: Path, roman_tree: object) -> str:
     return m.group(1).upper() if m else "UNK"
 
 
+def _extract_skycell_from_tree(path: Path, roman_tree: object) -> str:
+    if isinstance(roman_tree, dict):
+        meta = roman_tree.get("meta")
+        sky = _meta_get(meta, "wcsinfo", "skycell") or _meta_get(meta, "coadd_info", "skycell")
+        if sky:
+            return str(sky)
+    return _extract_skycell_from_name(path)
+
+
 def load_tile(path: Path, compute_digest: bool = True) -> TileRecord | None:
-    product_kind = _classify_product_kind(path)
     wcs_obj = None
     band = "UNK"
     skycell = "unknown"
@@ -201,6 +158,7 @@ def load_tile(path: Path, compute_digest: bool = True) -> TileRecord | None:
         print(f"  [WARN] skipping {path.name}: invalid shape {data.shape}")
         return None
 
+    # Only zero out non-finite / non-positive weights; preserve negative and HDR values.
     bad_w = ~np.isfinite(weight) | (weight <= 0.0) | ~np.isfinite(data)
     weight_clean = np.where(bad_w, np.float32(0.0), weight)
     data_clean = np.where(np.isfinite(data), data, np.float32(np.nan))
@@ -214,7 +172,6 @@ def load_tile(path: Path, compute_digest: bool = True) -> TileRecord | None:
     return TileRecord(
         path=path,
         band=band,
-        product_kind=product_kind,
         skycell=skycell,
         shape=data.shape,
         data=data_clean,
@@ -274,123 +231,33 @@ def build_union_wcs(
     return out_wcs, (out_h, out_w)
 
 
-def _layout_cache_path(
-    cache_dir: Path,
-    product_kind: str,
-    skycells: list[str],
-    ntiles: int,
-    pixel_scale: float,
-) -> Path:
-    sig = hashlib.sha256(
-        f"{product_kind}|{','.join(skycells)}|{ntiles}|{pixel_scale:.6f}".encode()
-    ).hexdigest()[:12]
-    return cache_dir / f"layout_{product_kind}_{sig}.json"
+def _overlap_offsets_bg_masked(aligned: list[tuple[np.ndarray, np.ndarray]]) -> list[np.ndarray]:
+    if len(aligned) <= 1:
+        return [d for d, _ in aligned]
+    ref_d, ref_w = aligned[0]
+    out = [(ref_d, ref_w)]
+    for d, w in aligned[1:]:
+        ov = (ref_w > 0) & (w > 0) & np.isfinite(ref_d) & np.isfinite(d)
+        if np.count_nonzero(ov) > 500:
+            diff = d[ov] - ref_d[ov]
+            med = np.median(diff)
+            mad = 1.4826 * np.median(np.abs(diff - med))
+            if mad > 0:
+                keep = np.abs(diff - med) <= 3.0 * mad
+                delta = float(np.median(diff[keep])) if np.any(keep) else float(med)
+            else:
+                delta = float(med)
+            d = d - delta
+        out.append((d, w))
+    return [d for d, _ in out]
 
 
-def _load_cached_layout(
-    cache_dir: Path,
-    product_kind: str,
-    skycells: list[str],
-    ntiles: int,
-    pixel_scale: float,
-    tiles: list[TileRecord],
-    tol_deg: float = 0.25,
-) -> tuple[WCS, tuple[int, int]] | tuple[None, None]:
-    path = _layout_cache_path(cache_dir, product_kind, skycells, ntiles, pixel_scale)
-    if not path.exists():
-        return None, None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        out_shape = tuple(int(v) for v in payload["out_shape"])
-        hdr = fits.Header.fromstring("\n".join(payload["wcs_cards"]), sep="\n")
-        wcs_obj = WCS(hdr)
-
-        coords = [c for t in tiles if (c := _footprint_sky(t.wcs, t.shape)) is not None]
-        if not coords:
-            return None, None
-        ra = np.concatenate([c.ra.deg for c in coords])
-        dec = np.concatenate([c.dec.deg for c in coords])
-        corners_x = np.array([0, out_shape[1] - 1, 0, out_shape[1] - 1], dtype=float)
-        corners_y = np.array([0, 0, out_shape[0] - 1, out_shape[0] - 1], dtype=float)
-        c_ra, c_dec = wcs_obj.pixel_to_world_values(corners_x, corners_y)
-        if (
-            ra.min() < c_ra.min() - tol_deg
-            or ra.max() > c_ra.max() + tol_deg
-            or dec.min() < c_dec.min() - tol_deg
-            or dec.max() > c_dec.max() + tol_deg
-        ):
-            return None, None
-        return wcs_obj, out_shape
-    except Exception:
-        return None, None
-
-
-def _save_cached_layout(
-    cache_dir: Path,
-    product_kind: str,
-    skycells: list[str],
-    ntiles: int,
-    pixel_scale: float,
-    out_wcs: WCS,
-    out_shape: tuple[int, int],
-) -> None:
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    path = _layout_cache_path(cache_dir, product_kind, skycells, ntiles, pixel_scale)
-    hdr_str = out_wcs.to_header().tostring(sep="\n", endcard=False, padding=False)
-    payload = {
-        "product_kind": product_kind,
-        "skycells": skycells,
-        "ntiles": ntiles,
-        "pixel_scale": pixel_scale,
-        "out_shape": [int(out_shape[0]), int(out_shape[1])],
-        "wcs_cards": [line for line in hdr_str.splitlines() if line.strip()],
-    }
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-
-
-def _try_fetch_manifest_hint(manifest_url: str, out_dir: Path) -> None:
-    try:
-        with urlopen(manifest_url, timeout=5.0) as resp:
-            raw = resp.read(256 * 1024)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "manifest_hint.json").write_bytes(raw)
-        print(f"[manifest] fetched hint ({len(raw)} bytes)")
-    except (URLError, TimeoutError, OSError) as exc:
-        print(f"[manifest] offline/skipped ({exc}); continuing with local WCS")
-
-
-def _tile_bbox_in_union(
-    tile: TileRecord,
-    out_wcs: WCS,
-    out_shape: tuple[int, int],
-    pad: int = 8,
-) -> tuple[int, int, int, int] | None:
-    sky = _footprint_sky(tile.wcs, tile.shape)
-    if sky is None:
-        return None
-    px, py = out_wcs.world_to_pixel(sky)
-    px = np.asarray(px, dtype=float)
-    py = np.asarray(py, dtype=float)
-    ok = np.isfinite(px) & np.isfinite(py)
-    if not np.any(ok):
-        return None
-    x0 = max(0, int(np.floor(px[ok].min())) - pad)
-    x1 = min(out_shape[1], int(np.ceil(px[ok].max())) + pad + 1)
-    y0 = max(0, int(np.floor(py[ok].min())) - pad)
-    y1 = min(out_shape[0], int(np.ceil(py[ok].max())) + pad + 1)
-    if x1 <= x0 or y1 <= y0:
-        return None
-    return y0, y1, x0, x1
-
-
-def _compute_tile_offset(
-    ref_d: np.ndarray | None,
-    ref_w: np.ndarray | None,
+def _overlap_offset_pair(
+    ref_d: np.ndarray,
+    ref_w: np.ndarray,
     d: np.ndarray,
     w: np.ndarray,
 ) -> float:
-    if ref_d is None or ref_w is None:
-        return 0.0
     ov = (ref_w > 0) & (w > 0) & np.isfinite(ref_d) & np.isfinite(d)
     if np.count_nonzero(ov) <= 500:
         return 0.0
@@ -401,54 +268,6 @@ def _compute_tile_offset(
         keep = np.abs(diff - med) <= 3.0 * mad
         return float(np.median(diff[keep])) if np.any(keep) else med
     return med
-
-
-def _normalize_order(order: str | int) -> int:
-    if isinstance(order, int):
-        return order
-    key = order.strip().lower()
-    if key in _ORDER_TO_INT:
-        return _ORDER_TO_INT[key]
-    raise ValueError(f"Unsupported reproject order: {order!r}")
-
-
-def _call_reproject(
-    array: np.ndarray,
-    wcs_in,
-    sub_wcs: WCS,
-    sub_shape: tuple[int, int],
-    workers: int,
-    order: str | int,
-) -> np.ndarray:
-    order_int = _normalize_order(order)
-    kwargs: dict[str, object] = {"shape_out": sub_shape, "order": order_int}
-    if "parallel" in _REPROJ_PARAMS:
-        kwargs["parallel"] = bool(workers > 1)
-    if "roundtrip_constraint" in _REPROJ_PARAMS:
-        kwargs["roundtrip_constraint"] = False
-    proj, _ = reproject_interp((array, wcs_in), sub_wcs, **kwargs)
-    return np.asarray(proj, dtype=np.float32)
-
-
-def _reproject_bbox(
-    tile: TileRecord,
-    out_wcs: WCS,
-    bbox: tuple[int, int, int, int],
-    workers: int,
-    order: str | int = "bilinear",
-) -> tuple[np.ndarray, np.ndarray]:
-    y0, y1, x0, x1 = bbox
-    sub_wcs = out_wcs.slice((slice(y0, y1), slice(x0, x1)))
-    sub_shape = (y1 - y0, x1 - x0)
-
-    d_proj = _call_reproject(tile.data, tile.wcs, sub_wcs, sub_shape, workers=workers, order=order)
-    w_min, w_max = float(np.nanmin(tile.weight)), float(np.nanmax(tile.weight))
-    if np.isclose(w_min, w_max, rtol=1e-6, atol=1e-9):
-        w_proj = np.where(np.isfinite(d_proj), np.float32(w_max), np.float32(0.0))
-    else:
-        w_proj = _call_reproject(tile.weight, tile.wcs, sub_wcs, sub_shape, workers=workers, order=0)
-        w_proj = np.where(np.isfinite(d_proj) & np.isfinite(w_proj) & (w_proj > 0), w_proj, np.float32(0.0))
-    return d_proj, w_proj.astype(np.float32)
 
 
 def write_master(
@@ -482,62 +301,162 @@ def write_master(
     fits.PrimaryHDU(cov.astype(np.float32), header=cov_hdr).writeto(cov_path, overwrite=True)
 
 
-def _select_product_files(files: list[Path], product_kind: str) -> list[Path]:
-    classified = {p: _classify_product_kind(p) for p in files}
-    usable = [p for p, k in classified.items() if k != "wcs"]
-    if product_kind == "all":
-        return usable
-    if product_kind != "auto":
-        return [p for p in usable if classified[p] == product_kind]
+def _process_band_worker(args: tuple[str, list[Path], Path, str, float, str]) -> str:
+    band, paths, out_dir, mode, pixel_scale, root_name = args
+    tiles = [rec for p in paths if (rec := load_tile(p, compute_digest=False)) is not None]
+    if not tiles:
+        return f"{band}: no valid tiles"
 
-    coadds = [p for p in usable if classified[p] == "coadd"]
-    cals = [p for p in usable if classified[p] == "cal"]
-    if coadds and cals:
-        print(
-            f"[ingest] auto product filter: keeping {len(coadds)} coadd, skipping {len(cals)} cal "
-            "(pass --product-kind all or cal to include them)."
+    skycells = sorted({t.skycell for t in tiles})
+    use_mosaic = (mode == "mosaic") or (mode == "auto" and (len(tiles) > 1 or len(skycells) > 1))
+
+    if not use_mosaic and len(tiles) == 1:
+        t = tiles[0]
+        master = np.where(t.weight > 0, t.data, np.nan).astype(np.float32)
+        hdr = (
+            t.wcs.to_fits().to_header()
+            if (t.wcs is not None and hasattr(t.wcs, "to_fits"))
+            else fits.Header()
         )
-        return coadds
-    return usable
+        write_master(
+            out_dir / f"roman_{band}_master.fits",
+            out_dir / f"roman_{band}_cov.fits",
+            master,
+            t.weight,
+            hdr,
+            band,
+            1,
+            skycells,
+            "SINGLE_FRAME",
+            root_name,
+        )
+        return f"Wrote {band} [SINGLE_FRAME] shape={master.shape} nan_frac={np.mean(~np.isfinite(master)):.6f}"
+
+    out_wcs, out_shape = build_union_wcs(tiles, pixel_scale_arcsec=pixel_scale)
+    print(f"[mosaic] {band}: tiles={len(tiles)} skycells={skycells} out_shape={out_shape}")
+
+    failed_wcs = 0
+    used_tiles = 0
+
+    if out_wcs is not None and out_shape is not None:
+        num = np.zeros(out_shape, dtype=np.float64)
+        den = np.zeros(out_shape, dtype=np.float64)
+        cov = np.zeros(out_shape, dtype=np.float64)
+
+        for idx, t in enumerate(tiles, start=1):
+            if t.wcs is None:
+                failed_wcs += 1
+                print(f"  [WARN] {band}: missing WCS for {t.path.name}")
+                continue
+            t0 = time.perf_counter()
+            try:
+                print(f"  [{band} {idx}/{len(tiles)}] reprojecting {t.path.name} -> {out_shape}")
+                d_proj, _ = reproject_interp((t.data, t.wcs), out_wcs, shape_out=out_shape)
+                pos = t.weight[t.weight > 0]
+                if pos.size > 0 and np.allclose(pos.min(), pos.max(), rtol=1e-6, atol=1e-9):
+                    w_proj = np.where(np.isfinite(d_proj), np.float32(pos.max()), 0.0)
+                else:
+                    w_proj, _ = reproject_interp((t.weight, t.wcs), out_wcs, shape_out=out_shape)
+                    w_proj = np.where(
+                        np.isfinite(d_proj) & np.isfinite(w_proj) & (w_proj > 0),
+                        w_proj,
+                        0.0,
+                    )
+
+                if used_tiles > 0:
+                    has_ref = den > 0
+                    ref_d = np.where(has_ref, num / np.maximum(den, 1e-12), np.nan)
+                    delta = _overlap_offset_pair(ref_d, den, d_proj, w_proj)
+                    d_lvl = d_proj - delta
+                    del ref_d
+                else:
+                    d_lvl = d_proj
+
+                ok = w_proj > 0
+                num += np.where(ok, d_lvl * w_proj, 0.0)
+                den += w_proj
+                cov += w_proj
+                used_tiles += 1
+                del d_proj, w_proj, d_lvl
+                print(f"  [{band} {idx}/{len(tiles)}] done in {time.perf_counter() - t0:.1f}s")
+            except Exception as exc:
+                failed_wcs += 1
+                print(f"  [WARN] {band}: reproject failed for {t.path.name}: {exc}")
+
+        if used_tiles > 0 and failed_wcs == 0:
+            master = np.where(den > 0, num / np.maximum(den, 1e-12), np.nan)
+            write_master(
+                out_dir / f"roman_{band}_master.fits",
+                out_dir / f"roman_{band}_cov.fits",
+                master,
+                cov,
+                out_wcs.to_header(),
+                band,
+                used_tiles,
+                skycells,
+                "WCS_MOSAIC_FAST",
+                root_name,
+            )
+            msg = f"Wrote {band} [WCS_MOSAIC_FAST] shape={master.shape} nan_frac={np.mean(~np.isfinite(master)):.6f}"
+            del num, den, cov, master
+            gc.collect()
+            return msg
+
+        del num, den, cov
+        gc.collect()
+        print(
+            f"  [WARN] {band}: incomplete WCS reprojection ({failed_wcs}/{len(tiles)} failed); "
+            "writing per-skycell masters."
+        )
+
+    by_sky: dict[str, list[TileRecord]] = defaultdict(list)
+    for t in tiles:
+        by_sky[t.skycell].append(t)
+    for sky, stiles in sorted(by_sky.items()):
+        ref_shape = stiles[0].shape
+        num = np.zeros(ref_shape, dtype=np.float64)
+        den = np.zeros(ref_shape, dtype=np.float64)
+        cov = np.zeros(ref_shape, dtype=np.float64)
+        used = 0
+        for t in stiles:
+            if t.shape != ref_shape:
+                continue
+            ok = t.weight > 0
+            num += np.where(ok, t.data * t.weight, 0.0)
+            den += t.weight
+            cov += t.weight
+            used += 1
+        master = np.where(den > 0, num / np.maximum(den, 1e-12), np.nan)
+        write_master(
+            out_dir / f"roman_{band}_{sky}_master.fits",
+            out_dir / f"roman_{band}_{sky}_cov.fits",
+            master,
+            cov,
+            fits.Header(),
+            band,
+            used,
+            [sky],
+            "PER_SKYCELL_FALLBACK",
+            root_name,
+        )
+    return f"Wrote {band} [PER_SKYCELL_FALLBACK]"
 
 
 def run_ingest(
     root: Path,
     out_dir: Path,
     mode: str = "auto",
-    product_kind: str = "auto",
     pixel_scale: float = 0.11,
     dedup: bool = True,
-    max_workers: int | None = None,
-    reproject_workers: int = 1,
-    reproject_order: str | int = "bilinear",
-    ram_fraction: float = 0.65,
-    cache_dir: Path | None = None,
-    manifest_url: str | None = None,
+    io_workers: int = 4,
+    band_workers: int = 1,
 ) -> None:
-    workers, ram_budget, ram_info = detect_system_resources(max_workers=max_workers, ram_fraction=ram_fraction)
-    reproj_workers = max(1, int(reproject_workers))
-    cache_root = cache_dir if cache_dir is not None else (out_dir / ".layout_cache")
-    suffix = "" if product_kind in ("auto", "coadd") else f"_{product_kind}"
-    print(
-        f"[sys]    io_workers={workers} | reproj_workers={reproj_workers} | "
-        f"ram_budget={ram_budget / 1024**3:.1f} GB ({ram_info})"
-    )
     print(f"[ingest] input_dir = {root.resolve()}")
     print(f"[ingest] out_dir   = {out_dir.resolve()}")
-    print(f"[ingest] pixel_scale = {pixel_scale:.4f}\"/px | mode = {mode} | product = {product_kind}")
 
-    if manifest_url:
-        _try_fetch_manifest_hint(manifest_url, out_dir)
-
-    all_files = sorted(p for p in root.rglob("*.asdf") if p.is_file() and not p.name.startswith("."))
-    if not all_files:
-        print(f"No .asdf files found under: {root}")
-        return
-
-    files = _select_product_files(all_files, product_kind=product_kind)
+    files = sorted(p for p in root.rglob("*.asdf") if p.is_file() and not p.name.startswith("."))
     if not files:
-        print(f"No matching .asdf files for product_kind={product_kind}")
+        print(f"No .asdf files found under: {root}")
         return
 
     quick_groups: dict[tuple[int, int], list[Path]] = defaultdict(list)
@@ -546,20 +465,18 @@ def run_ingest(
         quick_groups[(st.st_size, st.st_mtime_ns)].append(p)
     collision_paths = {p for grp in quick_groups.values() if len(grp) > 1 for p in grp}
 
-    io_workers = max(1, min(workers, len(files), 8))
-    print(f"[ingest] loading {len(files)} file(s) with {io_workers} I/O thread(s)...")
-    t_load0 = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=io_workers) as pool:
+    workers = max(1, min(io_workers, os.cpu_count() or 4, len(files)))
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         records = list(
             pool.map(
                 lambda p: load_tile(p, compute_digest=(dedup and p in collision_paths)),
                 files,
             )
         )
-    print(f"[ingest] loaded in {time.perf_counter() - t_load0:.1f}s")
 
     seen_digests: set[str] = set()
-    by_band: dict[str, list[TileRecord]] = defaultdict(list)
+    by_band_paths: dict[str, list[Path]] = defaultdict(list)
     for rec in records:
         if rec is None:
             continue
@@ -567,157 +484,26 @@ def run_ingest(
             print(f"  [SKIP] duplicate {rec.path.name} (digest={rec.digest})")
             continue
         seen_digests.add(rec.digest)
-        by_band[rec.band].append(rec)
+        by_band_paths[rec.band].append(rec.path)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    print("[ingest] bands:", {b: len(v) for b, v in sorted(by_band.items())})
+    print("[ingest] bands:", {b: len(v) for b, v in sorted(by_band_paths.items())})
 
-    for band, tiles in sorted(by_band.items()):
-        skycells = sorted({t.skycell for t in tiles})
-        kinds = sorted({t.product_kind for t in tiles})
-        kind_tag = kinds[0] if len(kinds) == 1 else "mixed"
-        use_mosaic = (mode == "mosaic") or (mode == "auto" and (len(tiles) > 1 or len(skycells) > 1))
+    tasks = [
+        (band, paths, out_dir, mode, pixel_scale, root.name)
+        for band, paths in sorted(by_band_paths.items())
+    ]
+    n_band_workers = max(1, min(band_workers, os.cpu_count() or 1, len(tasks)))
 
-        if not use_mosaic and len(tiles) == 1:
-            t = tiles[0]
-            master = np.where(t.weight > 0, t.data, np.nan).astype(np.float32)
-            hdr = (
-                t.wcs.to_fits().to_header()
-                if (t.wcs is not None and hasattr(t.wcs, "to_fits"))
-                else fits.Header()
-            )
-            write_master(
-                out_dir / f"roman_{band}{suffix}_master.fits",
-                out_dir / f"roman_{band}{suffix}_cov.fits",
-                master,
-                t.weight,
-                hdr,
-                band,
-                1,
-                skycells,
-                "SINGLE_FRAME",
-                root.name,
-            )
-            print(f"Wrote {band} [SINGLE_FRAME] shape={master.shape} nan_frac={np.mean(~np.isfinite(master)):.6f}")
-            continue
+    if n_band_workers > 1 and len(tasks) > 1:
+        with ProcessPoolExecutor(max_workers=n_band_workers) as pool:
+            for msg in pool.map(_process_band_worker, tasks):
+                print(msg)
+    else:
+        for task in tasks:
+            print(_process_band_worker(task))
 
-        out_wcs, out_shape = _load_cached_layout(
-            cache_root, kind_tag, skycells, len(tiles), pixel_scale, tiles
-        )
-        layout_src = "CACHE"
-        if out_wcs is None or out_shape is None:
-            out_wcs, out_shape = build_union_wcs(tiles, pixel_scale_arcsec=pixel_scale)
-            layout_src = "FRESH"
-            if out_wcs is not None and out_shape is not None:
-                _save_cached_layout(
-                    cache_root, kind_tag, skycells, len(tiles), pixel_scale, out_wcs, out_shape
-                )
-
-        print(f"[mosaic] {band}: tiles={len(tiles)} skycells={skycells} out_shape={out_shape} ({layout_src})")
-
-        if out_wcs is not None and out_shape is not None:
-            num = np.zeros(out_shape, dtype=np.float64)
-            den = np.zeros(out_shape, dtype=np.float64)
-            cov = np.zeros(out_shape, dtype=np.float64)
-            failed_wcs = 0
-            used_tiles = 0
-
-            for idx, t in enumerate(tiles, start=1):
-                if t.wcs is None:
-                    failed_wcs += 1
-                    print(f"  [WARN] {band}: missing WCS for {t.path.name}")
-                    continue
-                bbox = _tile_bbox_in_union(t, out_wcs, out_shape)
-                if bbox is None:
-                    failed_wcs += 1
-                    print(f"  [WARN] {band}: footprint outside canvas for {t.path.name}")
-                    continue
-                y0, y1, x0, x1 = bbox
-                t0 = time.perf_counter()
-                try:
-                    print(
-                        f"  [{band} {idx}/{len(tiles)}] reprojecting {t.path.name} "
-                        f"bbox=({y0}:{y1},{x0}:{x1}) ({reproj_workers} threads)"
-                    )
-                    d_proj, w_proj = _reproject_bbox(
-                        t, out_wcs, bbox, workers=reproj_workers, order=reproject_order
-                    )
-                    ref_slice = np.where(
-                        den[y0:y1, x0:x1] > 0,
-                        num[y0:y1, x0:x1] / np.maximum(den[y0:y1, x0:x1], 1e-12),
-                        np.nan,
-                    )
-                    delta = _compute_tile_offset(ref_slice, den[y0:y1, x0:x1], d_proj, w_proj)
-                    d_lvl = d_proj - np.float32(delta)
-
-                    ok = w_proj > 0
-                    num[y0:y1, x0:x1] += np.where(ok, d_lvl.astype(np.float64) * w_proj, 0.0)
-                    den[y0:y1, x0:x1] += w_proj
-                    cov[y0:y1, x0:x1] += w_proj
-                    used_tiles += 1
-                    del d_proj, w_proj, d_lvl, ref_slice
-                    print(f"  [{band} {idx}/{len(tiles)}] done in {time.perf_counter() - t0:.1f}s")
-                except Exception as exc:
-                    failed_wcs += 1
-                    print(f"  [WARN] {band}: reproject failed for {t.path.name}: {exc!r}")
-                    print(traceback.format_exc())
-
-            if used_tiles > 0 and failed_wcs == 0:
-                master = np.where(den > 0, num / np.maximum(den, 1e-12), np.nan).astype(np.float32)
-                write_master(
-                    out_dir / f"roman_{band}{suffix}_master.fits",
-                    out_dir / f"roman_{band}{suffix}_cov.fits",
-                    master,
-                    cov,
-                    out_wcs.to_header(),
-                    band,
-                    used_tiles,
-                    skycells,
-                    f"WCS_MOSAIC_{layout_src}",
-                    root.name,
-                )
-                print(f"Wrote {band} [WCS_MOSAIC] shape={master.shape} nan_frac={np.mean(~np.isfinite(master)):.6f}")
-                del num, den, cov, master
-                gc.collect()
-                continue
-
-            del num, den, cov
-            gc.collect()
-            print(
-                f"  [WARN] {band}: incomplete WCS reprojection ({failed_wcs}/{len(tiles)} failed); "
-                "writing per-skycell masters."
-            )
-
-        by_sky: dict[str, list[TileRecord]] = defaultdict(list)
-        for t in tiles:
-            by_sky[t.skycell].append(t)
-        for sky, stiles in sorted(by_sky.items()):
-            ref_shape = stiles[0].shape
-            num = np.zeros(ref_shape, dtype=np.float64)
-            den = np.zeros(ref_shape, dtype=np.float64)
-            cov = np.zeros(ref_shape, dtype=np.float64)
-            used = 0
-            for t in stiles:
-                if t.shape != ref_shape:
-                    continue
-                ok = t.weight > 0
-                num += np.where(ok, t.data * t.weight, 0.0)
-                den += t.weight
-                cov += t.weight
-                used += 1
-            master = np.where(den > 0, num / np.maximum(den, 1e-12), np.nan)
-            write_master(
-                out_dir / f"roman_{band}_{sky}{suffix}_master.fits",
-                out_dir / f"roman_{band}_{sky}{suffix}_cov.fits",
-                master,
-                cov,
-                fits.Header(),
-                band,
-                used,
-                [sky],
-                "PER_SKYCELL_FALLBACK",
-                root.name,
-            )
+    print(f"[ingest] finished in {time.perf_counter() - t0:.1f}s")
 
 
 def pick_directory(title: str, initial: Path | None = None) -> Path | None:
@@ -764,28 +550,9 @@ def main() -> None:
     parser.add_argument("--input-dir", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--mode", choices=("auto", "single", "mosaic"), default="auto")
-    parser.add_argument(
-        "--product-kind",
-        choices=("auto", "coadd", "cal", "all"),
-        default="auto",
-        help="Filter Roman product suffixes before mosaicking (skips *_wcs.asdf)",
-    )
     parser.add_argument("--pixel-scale", type=float, default=0.11)
-    parser.add_argument("--workers", type=int, default=None, help="Max I/O worker threads (default: auto)")
-    parser.add_argument(
-        "--reproject-workers",
-        type=int,
-        default=1,
-        help="Worker threads inside reproject_interp (default: 1 to avoid gwcs contention)",
-    )
-    parser.add_argument(
-        "--reproject-order",
-        choices=("nearest", "bilinear", "biquadratic", "bicubic"),
-        default="bilinear",
-    )
-    parser.add_argument("--ram-fraction", type=float, default=0.65, help="Fraction of available RAM to budget")
-    parser.add_argument("--cache-dir", type=Path, default=None, help="Offline layout cache directory")
-    parser.add_argument("--manifest-url", type=str, default=None, help="Optional online manifest hint URL")
+    parser.add_argument("--io-workers", type=int, default=4)
+    parser.add_argument("--band-workers", type=int, default=1)
     parser.add_argument("--no-dedup", action="store_true")
     parser.add_argument("--no-gui", action="store_true")
     args = parser.parse_args()
@@ -795,15 +562,10 @@ def main() -> None:
         input_dir,
         out_dir,
         mode=args.mode,
-        product_kind=args.product_kind,
         pixel_scale=args.pixel_scale,
         dedup=not args.no_dedup,
-        max_workers=args.workers,
-        reproject_workers=args.reproject_workers,
-        reproject_order=args.reproject_order,
-        ram_fraction=args.ram_fraction,
-        cache_dir=args.cache_dir,
-        manifest_url=args.manifest_url,
+        io_workers=args.io_workers,
+        band_workers=args.band_workers,
     )
 
 
