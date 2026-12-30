@@ -124,6 +124,7 @@ def fetch_from_mast(
     skip_existing: bool = True,
 ) -> list[Path]:
     """Download selected mast:roman_wfi/... URIs into cache_dir using astroquery.mast."""
+    has_coadd = any(_classify_uri_or_path(u) == "coadd" for u in uris)
     filtered: list[str] = []
     for uri in uris:
         kind = _classify_uri_or_path(uri)
@@ -135,10 +136,8 @@ def fetch_from_mast(
             continue
         if product_kind == "cal" and kind not in ("cal", "asn"):
             continue
-        if product_kind == "auto":
-            has_coadd = any(_classify_uri_or_path(u) == "coadd" for u in uris)
-            if has_coadd and kind == "cal":
-                continue
+        if product_kind == "auto" and has_coadd and kind == "cal":
+            continue
         band = _extract_band_from_name(uri)
         if bands and band != "UNK" and band not in bands:
             continue
@@ -167,7 +166,6 @@ def fetch_from_mast(
         def _dl_one(uri: str) -> None:
             dest = local_targets[uri]
             dest.parent.mkdir(parents=True, exist_ok=True)
-            # Download single product via MAST data product service
             Mast.download_file(uri, local_path=str(dest))
 
         t0 = time.perf_counter()
@@ -407,7 +405,6 @@ def _process_band_streaming(
         )
         return f"Wrote {band} [SINGLE_FRAME] shape={master.shape}", prior
 
-    # First pass: collect lightweight footprints without retaining all pixel arrays
     tile_meta: list[tuple[Path, SkyCoord | None]] = []
     for p in paths:
         loaded = load_tile_arrays(p)
@@ -442,7 +439,6 @@ def _process_band_streaming(
             continue
 
         t0 = time.perf_counter()
-        # Crop output slice to tile footprint bounding box when available to cut reproject work
         if fp is not None:
             px, py = out_wcs.world_to_pixel(fp)
             x0 = max(0, int(np.floor(np.nanmin(px))) - 8)
@@ -557,7 +553,6 @@ def run_ingest(
                 continue
             files.append(p)
 
-    # Deduplicate by resolved path
     files = sorted({p.resolve() for p in files})
     if not files:
         print("No matching .asdf files to mosaic.")
@@ -574,7 +569,6 @@ def run_ingest(
 
     def _tile_order(p: Path) -> tuple:
         stem = p.stem
-        # Match fileSetName prefix if present in Footprints-selection.csv
         for fs_name, (dec, ra, _) in fp_meta.items():
             if stem.startswith(fs_name):
                 return (0, dec, ra, p.name)
@@ -603,13 +597,118 @@ def run_ingest(
     print(f"[ingest] finished in {time.perf_counter() - t_start:.1f}s")
 
 
+def _tk_root():
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        root.attributes("-topmost", True)
+    except Exception:
+        pass
+    return root
+
+
+def pick_directory(title: str, initial: Path | None = None) -> Path | None:
+    try:
+        from tkinter import filedialog
+
+        root = _tk_root()
+        selected = filedialog.askdirectory(
+            title=title,
+            initialdir=str(initial) if initial and initial.exists() else None,
+        )
+        root.destroy()
+        return Path(selected) if selected else None
+    except Exception:
+        return None
+
+
+def pick_file(title: str, filetypes: list[tuple[str, str]], initial: Path | None = None) -> Path | None:
+    try:
+        from tkinter import filedialog
+
+        root = _tk_root()
+        selected = filedialog.askopenfilename(
+            title=title,
+            filetypes=filetypes,
+            initialdir=str(initial) if initial and initial.exists() else None,
+        )
+        root.destroy()
+        return Path(selected) if selected else None
+    except Exception:
+        return None
+
+
+def resolve_inputs(
+    input_dir: Path | None,
+    out_dir: Path | None,
+    manifest_html: Path | None,
+    footprints_csv: Path | None,
+    use_gui: bool,
+) -> tuple[Path | None, Path, Path | None, Path | None]:
+    if use_gui:
+        if manifest_html is None:
+            picked = pick_file(
+                "Select MAST MANIFEST.HTML (Cancel to skip MAST download)",
+                [("HTML manifest", "*.html *.htm"), ("All files", "*.*")],
+                initial=input_dir,
+            )
+            if picked is not None:
+                manifest_html = picked
+
+        if footprints_csv is None:
+            picked_csv = pick_file(
+                "Select MAST Footprints CSV (Cancel to skip)",
+                [("CSV files", "*.csv"), ("All files", "*.*")],
+                initial=manifest_html.parent if manifest_html else input_dir,
+            )
+            if picked_csv is not None:
+                footprints_csv = picked_csv
+
+        if input_dir is None:
+            picked_in = pick_directory(
+                "Select local Roman WFI .asdf folder (Cancel if using MANIFEST.HTML only)",
+                initial=manifest_html.parent if manifest_html else None,
+            )
+            if picked_in is not None:
+                input_dir = picked_in
+
+    if manifest_html is None and input_dir is None:
+        raw = input("Enter Roman WFI input folder (or MANIFEST.HTML path): ").strip().strip('"')
+        if not raw:
+            raise SystemExit("No input folder or manifest selected.")
+        p = Path(raw)
+        if p.is_file():
+            manifest_html = p
+        else:
+            input_dir = p
+
+    default_out = (
+        (input_dir / "band_masters")
+        if input_dir is not None
+        else (manifest_html.parent / "band_masters" if manifest_html is not None else Path("band_masters"))
+    )
+
+    if out_dir is None and use_gui:
+        picked_out = pick_directory(
+            "Select output folder for band masters (Cancel = default)",
+            initial=default_out.parent if default_out.parent.exists() else None,
+        )
+        out_dir = picked_out if picked_out is not None else default_out
+    elif out_dir is None:
+        out_dir = default_out
+
+    return input_dir, out_dir, manifest_html, footprints_csv
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Fetch MAST Roman WFI files and stream-mosaic into FITS.")
     parser.add_argument("--manifest-html", type=Path, default=None)
     parser.add_argument("--footprints-csv", type=Path, default=None)
     parser.add_argument("--cache-dir", type=Path, default=None)
     parser.add_argument("--input-dir", type=Path, default=None)
-    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--mode", choices=("auto", "single", "mosaic"), default="auto")
     parser.add_argument("--product-kind", choices=("auto", "coadd", "cal"), default="auto")
     parser.add_argument("--bands", type=str, default=None, help="Comma-separated bands, e.g. F062,F106,F146,F213")
@@ -618,14 +717,22 @@ def main() -> None:
     parser.add_argument("--fetch-workers", type=int, default=8)
     parser.add_argument("--io-workers", type=int, default=4)
     parser.add_argument("--band-workers", type=int, default=1)
+    parser.add_argument("--no-gui", action="store_true")
     args = parser.parse_args()
 
-    bands = {b.strip().upper() for b in args.bands.split(",") if b.strip()} if args.bands else None
-    run_ingest(
-        root=args.input_dir,
+    input_dir, out_dir, manifest_html, footprints_csv = resolve_inputs(
+        input_dir=args.input_dir,
         out_dir=args.out_dir,
         manifest_html=args.manifest_html,
         footprints_csv=args.footprints_csv,
+        use_gui=not args.no_gui,
+    )
+    bands = {b.strip().upper() for b in args.bands.split(",") if b.strip()} if args.bands else None
+    run_ingest(
+        root=input_dir,
+        out_dir=out_dir,
+        manifest_html=manifest_html,
+        footprints_csv=footprints_csv,
         cache_dir=args.cache_dir,
         mode=args.mode,
         product_kind=args.product_kind,
