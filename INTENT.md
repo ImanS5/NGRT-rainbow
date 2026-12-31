@@ -16,9 +16,9 @@ The STScI [WFI Optical Elements documentation](https://roman-docs.stsci.edu/roma
 
 ## User workflow
 
-1. Select a target and sky area in MAST, download the Roman WFI imaging ASDF products, and unzip them into a directory.
-2. Run `asdf2fits.py` to discover files recursively, deduplicate identical inputs by digest by default, and create FITS masters and coverage maps.
-3. Run `check_bad.py` on the generated masters to review basic numerical and provenance diagnostics. It does not audit the source ASDF files or certify scientific validity.
+1. Select a target and sky area in MAST, download the Roman WFI imaging ASDF products, and place them in a project input directory.
+2. Run `asdf2fits_fast.py` (recommended) to discover files recursively, deduplicate identical inputs, and create FITS masters and coverage maps.
+3. Optionally run `check_bad.py` on the generated masters to review basic numerical and provenance diagnostics. It does not audit the source ASDF files or certify scientific validity.
 4. Open the masters in `ngrt-wfi-image_builder.py`, adjust the multiband mapping and display, and export a TIFF with a JSON settings sidecar.
 5. Optionally refine that display export in Darktable for delivery. Darktable is a downstream application, not part of the scientific ingest path.
 
