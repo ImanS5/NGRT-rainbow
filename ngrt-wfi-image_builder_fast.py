@@ -601,19 +601,20 @@ def launch_viewer(
         luma_acc = np.zeros((h, w), dtype=np.float32)
         luma_w = 0.0
 
-        shelf_col = f146_shelf_rgb(shelf, active_space["name"]).astype(np.float32)
+        use_f146 = has_f146 and ("F146" in band_dict)
+        shelf_col = f146_shelf_rgb(shelf, active_space["name"]).astype(np.float32) if use_f146 else None
         for b, arr in band_dict.items():
             g, lift, soft = params[b]
             img = stretch_band(arr, scale=scales[b], mode=mode, lift=lift, soft=soft, midtone=midtone, ghs_b=ghs_b) * np.float32(g)
             c = base_colors[b].astype(np.float32)
-            if b == "F146":
+            if b == "F146" and shelf_col is not None:
                 c = (1.0 - np.float32(shelf_mix)) * c + np.float32(shelf_mix) * shelf_col
             rgb += img[..., None] * c[None, None, :]
-            if BAND_SPECS[b]["role"] == "tinted_luma":
+            if use_f146 and BAND_SPECS[b]["role"] == "tinted_luma":
                 luma_acc += img
                 luma_w += max(float(g), 1e-6)
 
-        if luma_w > 0.0 and f146_luma > 0.0:
+        if use_f146 and luma_w > 0.0 and f146_luma > 0.0:
             luma = luma_acc / np.float32(luma_w)
             rgb_luma = np.maximum(rgb.max(axis=-1), np.float32(1e-6))
             target_luma = (1.0 - np.float32(f146_luma)) * rgb_luma + np.float32(f146_luma) * luma
@@ -697,6 +698,26 @@ def launch_viewer(
 
     for sl, step in ((s_shelf, 0.02), (s_smix, 0.02), (s_luma, 0.02), (s_ev, 0.05), (s_norm, 0.01), (s_mid, 0.01), (s_ghs, 0.05)):
         slider_steps[sl] = step
+
+    status_badge = fig.text(
+        ctrl_x,
+        0.122,
+        "ready" if has_f146 else "ready (no F146 band)",
+        color=DARK_THEME["muted"],
+        fontsize=8.5,
+    )
+
+    for sl in (s_shelf, s_smix, s_luma):
+        sl.set_active(has_f146)
+        sl.ax.set_alpha(1.0 if has_f146 else 0.35)
+
+    def set_status(text: str, color: str = DARK_THEME["muted"], flush: bool = False) -> None:
+        status_badge.set_text(text)
+        status_badge.set_color(color)
+        fig.canvas.draw_idle()
+        if flush:
+            fig.canvas.draw()
+            fig.canvas.flush_events()
 
     btn_lock = Button(fig.add_axes([ctrl_x, 0.025, 0.082, 0.042]), "Re-Norm")
     btn_fit = Button(fig.add_axes([ctrl_x + 0.09, 0.025, 0.082, 0.042]), "Fit Crop")
@@ -797,17 +818,19 @@ def launch_viewer(
             data = json.loads(picked.read_text(encoding="utf-8"))
         except Exception as exc:
             print(f"[WARN] failed loading recipe {picked}: {exc}")
+            set_status(f"Load failed: {type(exc).__name__}", "#f85149", flush=True)
             return
         if "ev" in data:
             s_ev.set_val(float(data["ev"]))
         if "norm_pct" in data:
             s_norm.set_val(float(data["norm_pct"]))
-        if "f146_luma" in data:
-            s_luma.set_val(float(data["f146_luma"]))
-        if "f146_shelf" in data:
-            s_shelf.set_val(float(data["f146_shelf"]))
-        if "shelf_mix" in data:
-            s_smix.set_val(float(data["shelf_mix"]))
+        if has_f146:
+            if "f146_luma" in data:
+                s_luma.set_val(float(data["f146_luma"]))
+            if "f146_shelf" in data:
+                s_shelf.set_val(float(data["f146_shelf"]))
+            if "shelf_mix" in data:
+                s_smix.set_val(float(data["shelf_mix"]))
         if "mtf_mid" in data:
             s_mid.set_val(float(data["mtf_mid"]))
         if "ghs_b" in data:
@@ -820,6 +843,7 @@ def launch_viewer(
                 sliders[b][2].set_val(float(cfg.get("curve", BAND_SPECS[b]["soft"])))
         locked_denom["value"] = data.get("denom")
         render_now()
+        set_status(f"Loaded: {picked.name}", DARK_THEME["accent"], flush=True)
         print(f"[recipe] loaded {picked.name}")
 
     def on_reset(_event):
@@ -839,20 +863,33 @@ def launch_viewer(
         render_now()
         fit_to_footprint()
 
+    exporting = {"active": False}
+
     def on_export(_event):
+        if exporting["active"]:
+            return
+        exporting["active"] = True
+        btn_exp.label.set_text("Exporting...")
+        set_status("Exporting stripes (0%)...", DARK_THEME["accent"], flush=True)
+
         mode = radio_mode.value_selected
         params = current_params()
+        eff_luma = float(s_luma.val) if has_f146 else 0.0
+        eff_shelf = float(s_shelf.val) if has_f146 else 0.5
+        eff_smix = float(s_smix.val) if has_f146 else 0.0
+
         h, w = next(iter(raw_bands.values())).shape
         stripe = max(64, int(export_stripe_rows))
 
         denom = locked_denom["value"]
         if denom is None:
-            rgb_prev = compose_raw_rgb(preview_bands, params, mode, s_mid.val, s_ghs.val, s_luma.val, s_shelf.val, s_smix.val)
+            rgb_prev = compose_raw_rgb(preview_bands, params, mode, s_mid.val, s_ghs.val, eff_luma, eff_shelf, eff_smix)
             denom = compute_denom(rgb_prev, s_norm.val)
             del rgb_prev
 
         tif_path = next_available_path(out_dir, f"roman_wfi_{mode}_{active_space['name']}_f32", ".tif")
         meta_path = tif_path.with_suffix(".json")
+        full = None
         try:
             import tifffile
 
@@ -860,11 +897,14 @@ def launch_viewer(
             inv_denom = np.float32(1.0 / max(float(denom), 1e-6))
             ev_scale = np.float32(2.0 ** s_ev.val)
             roll_norm = np.float32(np.arcsinh(1.5))
+            n_stripes = max(1, int(np.ceil(h / stripe)))
 
-            for y0 in range(0, h, stripe):
+            for idx, y0 in enumerate(range(0, h, stripe), start=1):
                 y1 = min(h, y0 + stripe)
+                if idx == 1 or idx == n_stripes or idx % 4 == 0:
+                    set_status(f"Exporting stripes ({int(100 * idx / n_stripes)}%)...", DARK_THEME["accent"], flush=True)
                 stripe_dict = {b: raw_bands[b][y0:y1, :] for b in present}
-                rgb_s = compose_raw_rgb(stripe_dict, params, mode, s_mid.val, s_ghs.val, s_luma.val, s_shelf.val, s_smix.val)
+                rgb_s = compose_raw_rgb(stripe_dict, params, mode, s_mid.val, s_ghs.val, eff_luma, eff_shelf, eff_smix)
                 scaled_s = (rgb_s * inv_denom) * ev_scale
                 if soft_roll["active"]:
                     full[y0:y1, :, :] = np.clip(np.arcsinh(scaled_s * np.float32(1.5)) / roll_norm, 0.0, 2.0).astype(np.float32)
@@ -872,6 +912,7 @@ def launch_viewer(
                     full[y0:y1, :, :] = np.clip(scaled_s, 0.0, 2.0).astype(np.float32)
                 del stripe_dict, rgb_s, scaled_s
 
+            set_status("Writing TIFF + sidecar...", DARK_THEME["accent"], flush=True)
             tifffile.imwrite(tif_path, full)
             meta = {
                 "mode": mode,
@@ -881,9 +922,10 @@ def launch_viewer(
                 "denom": float(denom),
                 "ev": float(s_ev.val),
                 "norm_pct": float(s_norm.val),
-                "f146_luma": float(s_luma.val),
-                "f146_shelf": float(s_shelf.val),
-                "shelf_mix": float(s_smix.val),
+                "f146_present": has_f146,
+                "f146_luma": eff_luma,
+                "f146_shelf": eff_shelf,
+                "shelf_mix": eff_smix,
                 "mtf_mid": float(s_mid.val),
                 "ghs_b": float(s_ghs.val),
                 "project_manifest": str(manifest_path.resolve()) if manifest_path else None,
@@ -892,12 +934,17 @@ def launch_viewer(
             }
             meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
             print(f"Exported: {tif_path} (+ sidecar {meta_path.name})")
+            set_status(f"Exported: {tif_path.name}", "#3fb950", flush=True)
         except Exception as e:
             print("tifffile export failed:", e)
+            set_status(f"Export failed: {type(e).__name__}", "#f85149", flush=True)
         finally:
-            if "full" in locals():
+            if full is not None:
                 del full
             gc.collect()
+            exporting["active"] = False
+            btn_exp.label.set_text("Export f32")
+            fig.canvas.draw_idle()
 
     btn_lock.on_clicked(on_renorm)
     btn_fit.on_clicked(fit_to_footprint)
