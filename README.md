@@ -77,7 +77,7 @@ On a full 8-band LMC mosaic (`8116 × 8205`, 440 tiles total), `asdf2fits_fast.p
 <!-- Drop full_run_comparison.png into docs/assets/ and uncomment below -->
 <!-- ![Ingest Benchmark Comparison](./docs/assets/full_run_comparison.png) -->
 
-See [SYSTEM_REQUIREMENTS.md](./system_requirements_specification.md) for measured RAM budgets, hardware tiers, and viewer memory notes.
+See [system_requirements_specification.md](./system_requirements_specification.md) for measured RAM budgets, hardware tiers, and viewer memory notes.
 
 ## Known issue: mosaic appearance
 
