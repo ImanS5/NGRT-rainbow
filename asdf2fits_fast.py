@@ -6,6 +6,7 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
 import gc
 from html.parser import HTMLParser
+import json
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,8 @@ from reproject import reproject_interp
 import roman_datamodels as rdm
 
 KNOWN_BANDS = {"F062", "F087", "F106", "F129", "F146", "F158", "F184", "F213"}
+PROJECT_MANIFEST_NAME = "ngrt_project.json"
+RESOLVED_FOOTPRINTS_NAME = "footprints_resolved.csv"
 
 
 @dataclass
@@ -97,14 +100,33 @@ def _skycell_sort_key(path: Path) -> tuple[str, int, int, str]:
     return (region, yi, xi, path.name)
 
 
+def discover_sidecars(input_dir: Path | None, manifest_html: Path | None, footprints_csv: Path | None) -> tuple[Path | None, Path | None]:
+    search_roots = [p for p in (input_dir, input_dir.parent if input_dir else None, manifest_html.parent if manifest_html else None) if p and p.exists()]
+    if manifest_html is None:
+        for base in search_roots:
+            cands = sorted(base.glob("*manifest*.html")) + sorted(base.glob("*MANIFEST*.htm*"))
+            if cands:
+                manifest_html = cands[0]
+                break
+    if footprints_csv is None:
+        for base in search_roots:
+            cands = sorted(base.glob("*footprint*.csv")) + sorted(base.glob("*Footprint*.csv"))
+            if cands:
+                footprints_csv = cands[0]
+                break
+    return manifest_html, footprints_csv
+
+
 def load_footprints_order(footprints_csv: Path | None) -> dict[str, tuple[float, float, str]]:
-    """Return {fileSetName: (dec, ra, s_region)} from MAST Footprints-selection.csv."""
+    """Return {fileSetName: (dec, ra, s_region)} from MAST Footprints-selection.csv or resolved CSV."""
     if footprints_csv is None or not footprints_csv.exists():
         return {}
-    df = pd.read_csv(footprints_csv, sep=";")
+    sample = footprints_csv.read_text(encoding="utf-8", errors="replace")[:512]
+    sep = ";" if ";" in sample else ","
+    df = pd.read_csv(footprints_csv, sep=sep)
     out: dict[str, tuple[float, float, str]] = {}
     for row in df.itertuples(index=False):
-        fs = getattr(row, "fileSetName", None)
+        fs = getattr(row, "fileSetName", None) or getattr(row, "tile_stem", None)
         if not fs:
             continue
         ra = float(getattr(row, "ra", 0.0) or 0.0)
@@ -292,6 +314,21 @@ def _footprint_sky(wcs_obj, shape: tuple[int, int]) -> SkyCoord | None:
         return None
 
 
+def _s_region_from_coord(coord: SkyCoord | None) -> str:
+    if coord is None or coord.size == 0:
+        return ""
+    ra = np.asarray(coord.ra.deg, dtype=float)
+    dec = np.asarray(coord.dec.deg, dtype=float)
+    corners = [
+        (ra.min(), dec.min()),
+        (ra.max(), dec.min()),
+        (ra.max(), dec.max()),
+        (ra.min(), dec.max()),
+    ]
+    pts = " ".join(f"{r:.6f} {d:.6f}" for r, d in corners)
+    return f"POLYGON ICRS {pts}"
+
+
 def build_union_wcs(
     footprints: list[SkyCoord],
     pixel_scale_arcsec: float = 0.11,
@@ -371,6 +408,25 @@ def write_master(
     fits.PrimaryHDU(cov.astype(np.float32), header=cov_hdr).writeto(cov_path, overwrite=True)
 
 
+def write_resolved_footprints_csv(
+    out_dir: Path,
+    records: list[dict[str, object]],
+    source_csv: Path | None,
+) -> Path:
+    csv_path = out_dir / RESOLVED_FOOTPRINTS_NAME
+    df = pd.DataFrame(records)
+    df.to_csv(csv_path, sep=";", index=False)
+    if source_csv and source_csv.exists():
+        (out_dir / "footprints_source.txt").write_text(str(source_csv.resolve()), encoding="utf-8")
+    return csv_path
+
+
+def write_project_manifest(out_dir: Path, payload: dict[str, object]) -> Path:
+    manifest_path = out_dir / PROJECT_MANIFEST_NAME
+    manifest_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return manifest_path
+
+
 def _process_band_streaming(
     band: str,
     paths: list[Path],
@@ -380,44 +436,99 @@ def _process_band_streaming(
     root_name: str,
     suffix: str,
     prior: CanvasPrior | None,
-) -> tuple[str, CanvasPrior | None]:
+    force: bool = False,
+) -> tuple[dict[str, object], CanvasPrior | None]:
+    master_path = out_dir / f"roman_{band}{suffix}_master.fits"
+    cov_path = out_dir / f"roman_{band}{suffix}_cov.fits"
     skycells = sorted({_extract_skycell_from_name(p.name) for p in paths})
+
+    if not force and master_path.exists() and cov_path.exists():
+        try:
+            with fits.open(master_path, memmap=True) as hdul:
+                hdr = hdul[0].header
+                shape = tuple(int(v) for v in hdul[0].data.shape)
+            return {
+                "band": band,
+                "status": "SKIPPED_EXISTING",
+                "shape": shape,
+                "mosmode": str(hdr.get("MOSMODE", "EXISTING")),
+                "ntiles": int(hdr.get("NTILES", len(paths))),
+                "skycells": skycells,
+                "master_fits": str(master_path.resolve()),
+                "cov_fits": str(cov_path.resolve()),
+                "footprint_records": [],
+                "message": f"Skip {band} [EXISTING] shape={shape}",
+            }, prior
+        except Exception:
+            pass
+
     use_mosaic = (mode == "mosaic") or (mode == "auto" and (len(paths) > 1 or len(skycells) > 1))
 
     if not use_mosaic and len(paths) == 1:
         loaded = load_tile_arrays(paths[0])
         if loaded is None:
-            return f"{band}: no valid tile", prior
+            return {
+                "band": band,
+                "status": "FAILED",
+                "message": f"{band}: no valid tile",
+                "footprint_records": [],
+            }, prior
         data, weight, wcs_obj = loaded
+        coord = _footprint_sky(wcs_obj, data.shape)
         master = np.where(weight > 0, data, np.nan).astype(np.float32)
         hdr = wcs_obj.to_fits().to_header() if (wcs_obj is not None and hasattr(wcs_obj, "to_fits")) else fits.Header()
-        write_master(
-            out_dir / f"roman_{band}{suffix}_master.fits",
-            out_dir / f"roman_{band}{suffix}_cov.fits",
-            master,
-            weight,
-            hdr,
-            band,
-            1,
-            skycells,
-            "SINGLE_FRAME",
-            root_name,
-        )
-        return f"Wrote {band} [SINGLE_FRAME] shape={master.shape}", prior
+        write_master(master_path, cov_path, master, weight, hdr, band, 1, skycells, "SINGLE_FRAME", root_name)
+        fp_row = {
+            "fileSetName": paths[0].stem,
+            "band": band,
+            "skycell": _extract_skycell_from_name(paths[0].name),
+            "ra": float(coord.ra.deg.mean()) if coord is not None else np.nan,
+            "dec": float(coord.dec.deg.mean()) if coord is not None else np.nan,
+            "s_region": _s_region_from_coord(coord),
+            "source_path": str(paths[0].resolve()),
+        }
+        return {
+            "band": band,
+            "status": "OK",
+            "shape": list(master.shape),
+            "mosmode": "SINGLE_FRAME",
+            "ntiles": 1,
+            "skycells": skycells,
+            "master_fits": str(master_path.resolve()),
+            "cov_fits": str(cov_path.resolve()),
+            "footprint_records": [fp_row],
+            "message": f"Wrote {band} [SINGLE_FRAME] shape={master.shape}",
+        }, prior
 
     tile_meta: list[tuple[Path, SkyCoord | None]] = []
+    fp_records: list[dict[str, object]] = []
     for p in paths:
         loaded = load_tile_arrays(p)
         if loaded is None:
             continue
         data, _, wcs_obj = loaded
-        tile_meta.append((p, _footprint_sky(wcs_obj, data.shape)))
+        coord = _footprint_sky(wcs_obj, data.shape)
+        tile_meta.append((p, coord))
+        fp_records.append({
+            "fileSetName": p.stem,
+            "band": band,
+            "skycell": _extract_skycell_from_name(p.name),
+            "ra": float(coord.ra.deg.mean()) if coord is not None else np.nan,
+            "dec": float(coord.dec.deg.mean()) if coord is not None else np.nan,
+            "s_region": _s_region_from_coord(coord),
+            "source_path": str(p.resolve()),
+        })
         del loaded
 
     coords = [c for _, c in tile_meta if c is not None]
     canvas, layout_src = build_union_wcs(coords, pixel_scale_arcsec=pixel_scale, prior=prior)
     if canvas is None:
-        return f"{band}: no WCS prior", prior
+        return {
+            "band": band,
+            "status": "FAILED",
+            "message": f"{band}: no WCS prior",
+            "footprint_records": fp_records,
+        }, prior
 
     out_wcs, out_shape = canvas.wcs, canvas.shape
     out_h, out_w = out_shape
@@ -479,31 +590,37 @@ def _process_band_streaming(
 
     if used_tiles > 0 and failed_wcs == 0:
         master = np.where(den > 0, num / np.maximum(den, 1e-12), np.nan)
-        write_master(
-            out_dir / f"roman_{band}{suffix}_master.fits",
-            out_dir / f"roman_{band}{suffix}_cov.fits",
-            master,
-            cov,
-            out_wcs.to_header(),
-            band,
-            used_tiles,
-            skycells,
-            f"WCS_MOSAIC_{layout_src}",
-            root_name,
-        )
-        msg = f"Wrote {band} [WCS_MOSAIC_{layout_src}] shape={master.shape}"
+        mosmode = f"WCS_MOSAIC_{layout_src}"
+        write_master(master_path, cov_path, master, cov, out_wcs.to_header(), band, used_tiles, skycells, mosmode, root_name)
+        info = {
+            "band": band,
+            "status": "OK",
+            "shape": list(master.shape),
+            "mosmode": mosmode,
+            "ntiles": used_tiles,
+            "skycells": skycells,
+            "master_fits": str(master_path.resolve()),
+            "cov_fits": str(cov_path.resolve()),
+            "footprint_records": fp_records,
+            "message": f"Wrote {band} [{mosmode}] shape={master.shape}",
+        }
         del num, den, cov, master
         gc.collect()
-        return msg, canvas
+        return info, canvas
 
     del num, den, cov
     gc.collect()
-    return f"{band}: incomplete WCS ({failed_wcs}/{len(tile_meta)})", prior
+    return {
+        "band": band,
+        "status": "INCOMPLETE_WCS",
+        "message": f"{band}: incomplete WCS ({failed_wcs}/{len(tile_meta)})",
+        "footprint_records": fp_records,
+    }, prior
 
 
-def _process_band_worker(args: tuple) -> str:
-    msg, _ = _process_band_streaming(*args)
-    return msg
+def _process_band_worker(args: tuple) -> dict[str, object]:
+    info, _ = _process_band_streaming(*args)
+    return info
 
 
 def run_ingest(
@@ -520,13 +637,15 @@ def run_ingest(
     fetch_workers: int = 8,
     io_workers: int = 4,
     band_workers: int = 1,
+    force: bool = False,
 ) -> None:
     t_start = time.perf_counter()
+    manifest_html, footprints_csv = discover_sidecars(root, manifest_html, footprints_csv)
     files: list[Path] = []
+    dl_dir = cache_dir or (out_dir / "_mast_cache")
 
     if manifest_html is not None:
         uris = parse_manifest_uris(manifest_html)
-        dl_dir = cache_dir or (out_dir / "_mast_cache")
         files.extend(
             fetch_from_mast(
                 uris=uris,
@@ -582,18 +701,46 @@ def run_ingest(
     suffix = "" if product_kind in ("auto", "coadd") else f"_{product_kind}"
     root_name = manifest_html.stem if manifest_html else (root.name if root else "mast")
 
+    results: list[dict[str, object]] = []
     n_band_workers = max(1, min(band_workers, os.cpu_count() or 1, len(ordered_bands)))
     if n_band_workers > 1 and len(ordered_bands) > 1:
-        tasks = [(b, by_band[b], out_dir, mode, pixel_scale, root_name, suffix, None) for b, _ in ordered_bands]
+        tasks = [(b, by_band[b], out_dir, mode, pixel_scale, root_name, suffix, None, force) for b, _ in ordered_bands]
         with ProcessPoolExecutor(max_workers=n_band_workers) as pool:
-            for msg in pool.map(_process_band_worker, tasks):
-                print(msg)
+            for info in pool.map(_process_band_worker, tasks):
+                print(info["message"])
+                results.append(info)
     else:
         prior: CanvasPrior | None = None
         for b, _ in ordered_bands:
-            msg, prior = _process_band_streaming(b, by_band[b], out_dir, mode, pixel_scale, root_name, suffix, prior)
-            print(msg)
+            info, prior = _process_band_streaming(b, by_band[b], out_dir, mode, pixel_scale, root_name, suffix, prior, force=force)
+            print(info["message"])
+            results.append(info)
 
+    fp_rows: list[dict[str, object]] = []
+    band_manifest: dict[str, dict[str, object]] = {}
+    for info in results:
+        fp_rows.extend(info.get("footprint_records") or [])
+        band_manifest[str(info["band"])] = {
+            k: v for k, v in info.items() if k not in ("footprint_records", "message")
+        }
+
+    resolved_fp_csv = write_resolved_footprints_csv(out_dir, fp_rows, footprints_csv)
+    project_manifest = write_project_manifest(
+        out_dir,
+        {
+            "version": 1,
+            "root_dir": str(root.resolve()) if root else None,
+            "out_dir": str(out_dir.resolve()),
+            "manifest_html": str(manifest_html.resolve()) if manifest_html else None,
+            "footprints_csv_input": str(footprints_csv.resolve()) if footprints_csv else None,
+            "footprints_csv": str(resolved_fp_csv.resolve()),
+            "cache_dir": str(dl_dir.resolve()),
+            "pixel_scale_arcsec": pixel_scale,
+            "product_kind": product_kind,
+            "bands": band_manifest,
+        },
+    )
+    print(f"[manifest] wrote {project_manifest.name} + {resolved_fp_csv.name}")
     print(f"[ingest] finished in {time.perf_counter() - t_start:.1f}s")
 
 
@@ -659,7 +806,7 @@ def resolve_inputs(
 
         if footprints_csv is None:
             picked_csv = pick_file(
-                "Select MAST Footprints CSV (Cancel to skip)",
+                "Select MAST Footprints CSV (Cancel to auto-discover or generate)",
                 [("CSV files", "*.csv"), ("All files", "*.*")],
                 initial=manifest_html.parent if manifest_html else input_dir,
             )
@@ -717,6 +864,7 @@ def main() -> None:
     parser.add_argument("--fetch-workers", type=int, default=8)
     parser.add_argument("--io-workers", type=int, default=4)
     parser.add_argument("--band-workers", type=int, default=1)
+    parser.add_argument("--force", action="store_true", help="Rebuild existing band masters")
     parser.add_argument("--no-gui", action="store_true")
     args = parser.parse_args()
 
@@ -742,6 +890,7 @@ def main() -> None:
         fetch_workers=args.fetch_workers,
         io_workers=args.io_workers,
         band_workers=args.band_workers,
+        force=args.force,
     )
 
 
