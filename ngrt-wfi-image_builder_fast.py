@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,7 @@ BAND_SPECS = {
 
 STRETCH_MODES = ("linear", "asinh", "mtf", "ghs", "log")
 COLOR_SPACES = ("srgb", "display_p3", "rec2020")
+PROJECT_MANIFEST_NAME = "ngrt_project.json"
 
 DARK_THEME = {
     "bg": "#0e1116",
@@ -73,7 +75,6 @@ def recommend_subsample(shape: tuple[int, int], user_subsample: int | None) -> i
         return int(user_subsample)
     h, w = shape
     peak = max(h, w)
-    # Keep interactive preview around ~1400 px on the longest side
     return max(1, int(np.ceil(peak / 1400.0)))
 
 
@@ -97,7 +98,10 @@ def pick_directory(title: str, initial: Path | None = None) -> Path | None:
 
         root = tk.Tk()
         root.withdraw()
-        root.attributes("-topmost", True)
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
         selected = filedialog.askdirectory(
             title=title,
             initialdir=str(initial) if initial and initial.exists() else None,
@@ -108,11 +112,43 @@ def pick_directory(title: str, initial: Path | None = None) -> Path | None:
         return None
 
 
+def pick_file(title: str, filetypes: list[tuple[str, str]], initial: Path | None = None) -> Path | None:
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        selected = filedialog.askopenfilename(
+            title=title,
+            filetypes=filetypes,
+            initialdir=str(initial) if initial and initial.exists() else None,
+        )
+        root.destroy()
+        return Path(selected) if selected else None
+    except Exception:
+        return None
+
+
+def load_project_handoff(masters_dir: Path) -> tuple[Path | None, dict | None]:
+    for cand in (masters_dir / PROJECT_MANIFEST_NAME, masters_dir.parent / PROJECT_MANIFEST_NAME):
+        if cand.exists():
+            try:
+                return cand, json.loads(cand.read_text(encoding="utf-8"))
+            except Exception as exc:
+                print(f"[WARN] failed reading {cand}: {exc}")
+    return None, None
+
+
 def resolve_viewer_dirs(
     masters_dir: Path | None,
     out_dir: Path | None,
     use_gui: bool,
-) -> tuple[Path, Path]:
+) -> tuple[Path, Path, Path | None, dict | None]:
     if masters_dir is None and use_gui:
         masters_dir = pick_directory("Select band_masters folder (roman_<BAND>_master.fits)")
     if masters_dir is None:
@@ -121,16 +157,21 @@ def resolve_viewer_dirs(
             raise SystemExit("No masters directory selected.")
         masters_dir = Path(raw)
 
-    if out_dir is None and use_gui:
-        picked_out = pick_directory(
-            "Select export folder for float32 TIFFs (Cancel = <masters_dir>.parent)",
-            initial=masters_dir.parent,
-        )
-        out_dir = picked_out if picked_out is not None else masters_dir.parent
-    elif out_dir is None:
-        out_dir = masters_dir.parent
+    manifest_path, manifest = load_project_handoff(masters_dir)
 
-    return masters_dir, out_dir
+    if out_dir is None:
+        if manifest and manifest.get("root_dir"):
+            out_dir = Path(str(manifest["root_dir"])) / "exports"
+        elif use_gui:
+            picked_out = pick_directory(
+                "Select export folder for float32 TIFFs (Cancel = <masters_dir>.parent/exports)",
+                initial=masters_dir.parent,
+            )
+            out_dir = picked_out if picked_out is not None else (masters_dir.parent / "exports")
+        else:
+            out_dir = masters_dir.parent / "exports"
+
+    return masters_dir, out_dir, manifest_path, manifest
 
 
 def _extract_celestial_wcs(header: fits.Header) -> WCS | None:
@@ -182,6 +223,13 @@ def build_bands_union_wcs(
     wcs_inputs = [(arr, wcs) for _, arr, wcs in items if wcs is not None]
     if not wcs_inputs:
         return None, None
+
+    if len(wcs_inputs) > 1 and all(
+        _wcs_matches(wcs_inputs[0][1], wcs, wcs_inputs[0][0].shape, arr.shape)
+        for arr, wcs in wcs_inputs[1:]
+    ):
+        base_arr, base_wcs = wcs_inputs[0]
+        return _scale_wcs_to_max_dim(base_wcs, base_arr.shape, max_union_dim)
 
     try:
         union_wcs, union_shape = find_optimal_celestial_wcs(wcs_inputs)
@@ -241,7 +289,6 @@ def heal_and_bg(arr: np.ndarray, max_dist: float = 12.0, halo_sigma: float = 16.
     if np.all(finite):
         return np.maximum(a - bg, 0.0).astype(np.float32)
 
-    # Bounding-box optimization: run EDT and Gaussian halo only inside the finite footprint + margin
     pad = int(np.ceil(max(max_dist, halo_sigma * 3.0))) + 2
     ys, xs = np.where(finite)
     y0, y1 = max(0, int(ys.min()) - pad), min(a.shape[0], int(ys.max()) + pad + 1)
@@ -274,6 +321,13 @@ def compute_scale(arr: np.ndarray) -> float:
     return float(max(1.4826 * mad * 4.0, p99 * 0.05, 1e-3))
 
 
+def _cache_key(masters_dir: Path, band: str, shape: tuple[int, int], max_union_dim: int, stride: int) -> str:
+    path = masters_dir / f"roman_{band}_master.fits"
+    st = path.stat()
+    raw = f"{path.resolve()}|{st.st_size}|{st.st_mtime_ns}|{shape}|{max_union_dim}|{stride}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def spectral_band_rgb(
     lam_um: float,
     width_um: float,
@@ -281,7 +335,6 @@ def spectral_band_rgb(
     width_desat: float = 0.35,
 ) -> np.ndarray:
     t = float(np.clip((lam_um - 0.62) / (2.13 - 0.62), 0.0, 1.0))
-
     r = np.clip((t - 0.34) / 0.52, 0.0, 1.0) ** 0.85 + 0.16 * np.exp(-0.5 * ((t - 0.0) / 0.16) ** 2)
     g = np.exp(-0.5 * ((t - 0.50) / 0.24) ** 2)
     b = np.exp(-0.5 * ((t - 0.10) / 0.22) ** 2)
@@ -414,7 +467,7 @@ def apply_frame_preset(preset: str, valid_mask: np.ndarray, ax, fig) -> None:
         w_box = max(x1 - x0 + 1, 2 * (y1 - y0 + 1))
         hx = 0.5 * w_box
         hy = 0.25 * w_box
-    else:  # "fit"
+    else:
         hx = 0.5 * (x1 - x0 + 1) * 1.03
         hy = 0.5 * (y1 - y0 + 1) * 1.03
 
@@ -426,21 +479,27 @@ def apply_frame_preset(preset: str, valid_mask: np.ndarray, ax, fig) -> None:
 def launch_viewer(
     masters_dir: Path,
     out_dir: Path,
+    manifest_path: Path | None = None,
+    manifest: dict | None = None,
     subsample: int | None = None,
     width_desat: float = 0.35,
     color_space: str = "srgb",
     max_union_dim: int = 8192,
     max_workers: int | None = None,
     ram_fraction: float = 0.65,
+    use_cache: bool = True,
+    export_stripe_rows: int = 1024,
 ) -> None:
     workers, ram_budget, ram_info = detect_system_resources(max_workers=max_workers, ram_fraction=ram_fraction)
     print(f"[sys] workers={workers} | ram_budget={ram_budget / 1024**3:.1f} GB ({ram_info})")
+    if manifest_path is not None:
+        print(f"[project] loaded {manifest_path.name}")
 
     loaded: list[tuple[str, np.ndarray, WCS | None]] = []
     for band in BAND_SPECS:
         path = masters_dir / f"roman_{band}_master.fits"
         if path.exists():
-            with fits.open(path, memmap=False) as hdul:
+            with fits.open(path, memmap=True) as hdul:
                 hdr = hdul[0].header
                 raw_data = np.asarray(hdul[0].data, dtype=np.float32)
             loaded.append((band, raw_data, _extract_celestial_wcs(hdr)))
@@ -449,47 +508,69 @@ def launch_viewer(
         raise FileNotFoundError(f"No roman_<BAND>_master.fits files found in {masters_dir}")
 
     union_wcs, union_shape = build_bands_union_wcs(loaded, max_union_dim=max_union_dim)
+    ref_shape = union_shape if (union_wcs is not None and union_shape is not None) else loaded[0][1].shape
+    eff_subsample = recommend_subsample(ref_shape, subsample)
+
+    cache_dir = masters_dir / "_viewer_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
 
     raw_bands: dict[str, np.ndarray] = {}
+    preview_bands: dict[str, np.ndarray] = {}
     valid_footprints: list[np.ndarray] = []
     scales: dict[str, float] = {}
 
     if union_wcs is not None and union_shape is not None:
         print(f"[union] aligning {len(loaded)} band(s) onto union canvas {union_shape} ({workers} threads)")
-        ref_shape = union_shape
         for band, raw_data, wcs in loaded:
             if wcs is None:
                 print(f"  [WARN] {band}: missing WCS; skipping union reproject.")
                 continue
+            key = _cache_key(masters_dir, band, union_shape, max_union_dim, eff_subsample)
+            proxy_file = cache_dir / f"{band}_{key}.npz"
+            if use_cache and proxy_file.exists():
+                try:
+                    z = np.load(proxy_file)
+                    preview_bands[band] = np.asarray(z["preview"], dtype=np.float32)
+                    scales[band] = float(z["scale"])
+                    valid_footprints.append(np.asarray(z["valid"], dtype=bool))
+                    raw_bands[band] = raw_data
+                    print(f"  [{band}] loaded cached proxy ({proxy_file.name})")
+                    continue
+                except Exception:
+                    pass
+
             if _wcs_matches(wcs, union_wcs, raw_data.shape, union_shape):
-                print(f"  [{band}] WCS already matches union grid — skipping reproject.")
                 proj = raw_data
                 fp = np.isfinite(proj) & (proj != 0.0)
             else:
-                proj, footprint = reproject_interp(
-                    (raw_data, wcs),
-                    union_wcs,
-                    shape_out=union_shape,
-                    parallel=workers,
-                )
+                proj, footprint = reproject_interp((raw_data, wcs), union_wcs, shape_out=union_shape, parallel=workers)
                 proj = np.asarray(proj, dtype=np.float32)
                 fp = np.isfinite(proj) & (footprint > 0.0) & (proj != 0.0)
-            valid_footprints.append(fp)
             arr = heal_and_bg(proj)
+            sc = compute_scale(arr)
             raw_bands[band] = arr
-            scales[band] = compute_scale(arr)
+            scales[band] = sc
+            p_arr = arr[::eff_subsample, ::eff_subsample]
+            p_fp = fp[::eff_subsample, ::eff_subsample]
+            preview_bands[band] = p_arr
+            valid_footprints.append(p_fp)
+            if use_cache:
+                try:
+                    np.savez_compressed(proxy_file, preview=p_arr, valid=p_fp, scale=np.float32(sc))
+                except Exception:
+                    pass
     else:
-        ref_shape = loaded[0][1].shape
         for band, raw_data, _ in loaded:
             if raw_data.shape != ref_shape:
-                print(f"  [WARN] {band}: no WCS and shape {raw_data.shape} != {ref_shape}; skipping.")
                 continue
-            valid_footprints.append(np.isfinite(raw_data) & (raw_data != 0.0))
+            fp = np.isfinite(raw_data) & (raw_data != 0.0)
             arr = heal_and_bg(raw_data)
+            sc = compute_scale(arr)
             raw_bands[band] = arr
-            scales[band] = compute_scale(arr)
+            scales[band] = sc
+            preview_bands[band] = arr[::eff_subsample, ::eff_subsample]
+            valid_footprints.append(fp[::eff_subsample, ::eff_subsample])
 
-    # Free original loaded arrays immediately to reclaim RAM
     del loaded
     gc.collect()
 
@@ -497,33 +578,20 @@ def launch_viewer(
     if not present:
         raise RuntimeError("No bands could be aligned onto a common canvas.")
 
-    combined_valid = (
-        np.logical_or.reduce(valid_footprints)
-        if valid_footprints
-        else np.ones(ref_shape, dtype=bool)
-    )
-    del valid_footprints
-
-    eff_subsample = recommend_subsample(ref_shape, subsample)
-    print(f"[preview] canvas={ref_shape} | subsample={eff_subsample}")
-    preview_bands = {b: raw_bands[b][::eff_subsample, ::eff_subsample] for b in present}
-    preview_valid = combined_valid[::eff_subsample, ::eff_subsample]
+    has_f146 = "F146" in present
+    preview_valid = np.logical_or.reduce(valid_footprints) if valid_footprints else np.ones(next(iter(preview_bands.values())).shape, dtype=bool)
     active_space = {"name": color_space if color_space in COLOR_SPACES else "srgb"}
 
     def build_colors(space_name: str) -> dict[str, np.ndarray]:
         return {
-            b: spectral_band_rgb(
-                BAND_SPECS[b]["lam"],
-                BAND_SPECS[b]["width"],
-                color_space=space_name,
-                width_desat=width_desat,
-            )
+            b: spectral_band_rgb(BAND_SPECS[b]["lam"], BAND_SPECS[b]["width"], color_space=space_name, width_desat=width_desat)
             for b in present
         }
 
     base_colors = build_colors(active_space["name"])
     auto_norm = {"active": True}
     soft_roll = {"active": True}
+    hdr_clip_overlay = {"active": False}
     locked_denom = {"value": None}
     last_mode = {"name": "linear"}
 
@@ -536,15 +604,7 @@ def launch_viewer(
         shelf_col = f146_shelf_rgb(shelf, active_space["name"]).astype(np.float32)
         for b, arr in band_dict.items():
             g, lift, soft = params[b]
-            img = stretch_band(
-                arr,
-                scale=scales[b],
-                mode=mode,
-                lift=lift,
-                soft=soft,
-                midtone=midtone,
-                ghs_b=ghs_b,
-            ) * np.float32(g)
+            img = stretch_band(arr, scale=scales[b], mode=mode, lift=lift, soft=soft, midtone=midtone, ghs_b=ghs_b) * np.float32(g)
             c = base_colors[b].astype(np.float32)
             if b == "F146":
                 c = (1.0 - np.float32(shelf_mix)) * c + np.float32(shelf_mix) * shelf_col
@@ -582,13 +642,8 @@ def launch_viewer(
     fig = plt.figure(figsize=(16.5, 9.4))
     ax = fig.add_axes([0.02, 0.06, 0.55, 0.90])
 
-    init_params = {
-        b: (BAND_SPECS[b]["gain"], BAND_SPECS[b]["lift"], BAND_SPECS[b]["soft"])
-        for b in present
-    }
-    frame0 = finalize_frame(
-        preview_bands, init_params, "linear", 0.25, 1.5, 0.25, 0.5, 0.65, 99.95, 0.0
-    )
+    init_params = {b: (BAND_SPECS[b]["gain"], BAND_SPECS[b]["lift"], BAND_SPECS[b]["soft"]) for b in present}
+    frame0 = finalize_frame(preview_bands, init_params, "linear", 0.25, 1.5, 0.25, 0.5, 0.65, 99.95, 0.0)
     artist = ax.imshow(np.clip(frame0, 0.0, 1.0), aspect="equal")
     ax.axis("off")
 
@@ -605,8 +660,8 @@ def launch_viewer(
     cax_space = fig.add_axes([ctrl_x + 0.105, 0.85, 0.095, 0.11])
     radio_space = RadioButtons(cax_space, COLOR_SPACES, active=COLOR_SPACES.index(active_space["name"]))
 
-    chk_ax = fig.add_axes([ctrl_x + 0.21, 0.85, 0.135, 0.11])
-    checks = CheckButtons(chk_ax, ["Auto Norm", "Soft Roll"], [True, True])
+    chk_ax = fig.add_axes([ctrl_x + 0.21, 0.84, 0.145, 0.12])
+    checks = CheckButtons(chk_ax, ["Auto Norm", "Soft Roll", "HDR >1.0"], [True, True, False])
     mode_badge = fig.text(
         ctrl_x + 0.105,
         0.785,
@@ -640,23 +695,16 @@ def launch_viewer(
     s_mid = Slider(fig.add_axes([ctrl_x + 0.085, base_y - 0.144, 0.11, row_h]), "MTF mid", 0.02, 0.90, valinit=0.25)
     s_ghs = Slider(fig.add_axes([ctrl_x + 0.245, base_y - 0.144, 0.11, row_h]), "GHS b", 0.1, 8.0, valinit=1.5)
 
-    for sl, step in (
-        (s_shelf, 0.02),
-        (s_smix, 0.02),
-        (s_luma, 0.02),
-        (s_ev, 0.05),
-        (s_norm, 0.01),
-        (s_mid, 0.01),
-        (s_ghs, 0.05),
-    ):
+    for sl, step in ((s_shelf, 0.02), (s_smix, 0.02), (s_luma, 0.02), (s_ev, 0.05), (s_norm, 0.01), (s_mid, 0.01), (s_ghs, 0.05)):
         slider_steps[sl] = step
 
     btn_lock = Button(fig.add_axes([ctrl_x, 0.025, 0.082, 0.042]), "Re-Norm")
     btn_fit = Button(fig.add_axes([ctrl_x + 0.09, 0.025, 0.082, 0.042]), "Fit Crop")
     btn_sq = Button(fig.add_axes([ctrl_x + 0.18, 0.025, 0.082, 0.042]), "1:1 Crop")
     btn_2x1 = Button(fig.add_axes([ctrl_x + 0.27, 0.025, 0.082, 0.042]), "2:1 Crop")
-    btn_reset = Button(fig.add_axes([ctrl_x, 0.075, 0.12, 0.040]), "Reset")
-    btn_exp = Button(fig.add_axes([ctrl_x + 0.135, 0.075, 0.217, 0.040]), "Export f32")
+    btn_reset = Button(fig.add_axes([ctrl_x, 0.075, 0.082, 0.040]), "Reset")
+    btn_load = Button(fig.add_axes([ctrl_x + 0.09, 0.075, 0.082, 0.040]), "Load JSON")
+    btn_exp = Button(fig.add_axes([ctrl_x + 0.18, 0.075, 0.172, 0.040]), "Export f32")
 
     timer = fig.canvas.new_timer(interval=50)
     timer.single_shot = True
@@ -668,28 +716,28 @@ def launch_viewer(
         tags = [f"mode: {mode}"]
         if soft_roll["active"]:
             tags.append("roll")
+        if hdr_clip_overlay["active"]:
+            tags.append("HDR>1")
         mode_badge.set_text(f"{' + '.join(tags)} ({active_space['name']})")
         for _, _, ss in sliders.values():
             ss.label.set_color(DARK_THEME["text"])
         s_mid.label.set_color(DARK_THEME["accent"] if mode == "mtf" else DARK_THEME["muted"])
         s_ghs.label.set_color(DARK_THEME["accent"] if mode == "ghs" else DARK_THEME["muted"])
+        f146_color = DARK_THEME["text"] if has_f146 else DARK_THEME["muted"]
+        for sl in (s_shelf, s_smix, s_luma):
+            sl.label.set_color(f146_color)
 
     def render_now():
         mode = radio_mode.value_selected
         sync_mode_colors(mode)
         frame = finalize_frame(
-            preview_bands,
-            current_params(),
-            mode,
-            s_mid.val,
-            s_ghs.val,
-            s_luma.val,
-            s_shelf.val,
-            s_smix.val,
-            s_norm.val,
-            s_ev.val,
+            preview_bands, current_params(), mode, s_mid.val, s_ghs.val, s_luma.val, s_shelf.val, s_smix.val, s_norm.val, s_ev.val
         )
-        artist.set_data(np.clip(frame, 0.0, 1.0))
+        disp = np.clip(frame, 0.0, 1.0).copy()
+        if hdr_clip_overlay["active"]:
+            over = frame.max(axis=-1) > 1.0
+            disp[over] = np.array([1.0, 0.15, 0.85], dtype=np.float32)
+        artist.set_data(disp)
         fig.canvas.draw_idle()
 
     timer.add_callback(render_now)
@@ -720,8 +768,7 @@ def launch_viewer(
             return
         direction = 1.0 if getattr(event, "step", 0.0) > 0 or event.button == "up" else -1.0
         step = slider_steps[sl] * (0.2 if event.key == "shift" else 1.0)
-        new_val = float(np.clip(sl.val + direction * step, sl.valmin, sl.valmax))
-        sl.set_val(new_val)
+        sl.set_val(float(np.clip(sl.val + direction * step, sl.valmin, sl.valmax)))
 
     fig.canvas.mpl_connect("scroll_event", on_scroll)
 
@@ -730,6 +777,8 @@ def launch_viewer(
             auto_norm["active"] = not auto_norm["active"]
         elif label == "Soft Roll":
             soft_roll["active"] = not soft_roll["active"]
+        elif label == "HDR >1.0":
+            hdr_clip_overlay["active"] = not hdr_clip_overlay["active"]
         schedule_update()
 
     checks.on_clicked(on_check)
@@ -739,6 +788,39 @@ def launch_viewer(
     def on_renorm(_event):
         locked_denom["value"] = None
         render_now()
+
+    def on_load_json(_event):
+        picked = pick_file("Select exported JSON look recipe", [("JSON recipe", "*.json"), ("All files", "*.*")], initial=out_dir)
+        if not picked:
+            return
+        try:
+            data = json.loads(picked.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"[WARN] failed loading recipe {picked}: {exc}")
+            return
+        if "ev" in data:
+            s_ev.set_val(float(data["ev"]))
+        if "norm_pct" in data:
+            s_norm.set_val(float(data["norm_pct"]))
+        if "f146_luma" in data:
+            s_luma.set_val(float(data["f146_luma"]))
+        if "f146_shelf" in data:
+            s_shelf.set_val(float(data["f146_shelf"]))
+        if "shelf_mix" in data:
+            s_smix.set_val(float(data["shelf_mix"]))
+        if "mtf_mid" in data:
+            s_mid.set_val(float(data["mtf_mid"]))
+        if "ghs_b" in data:
+            s_ghs.set_val(float(data["ghs_b"]))
+        bands_cfg = data.get("bands") or {}
+        for b, cfg in bands_cfg.items():
+            if b in sliders:
+                sliders[b][0].set_val(float(cfg.get("gain", BAND_SPECS[b]["gain"])))
+                sliders[b][1].set_val(float(cfg.get("lift", BAND_SPECS[b]["lift"])))
+                sliders[b][2].set_val(float(cfg.get("curve", BAND_SPECS[b]["soft"])))
+        locked_denom["value"] = data.get("denom")
+        render_now()
+        print(f"[recipe] loaded {picked.name}")
 
     def on_reset(_event):
         for b in present:
@@ -760,27 +842,36 @@ def launch_viewer(
     def on_export(_event):
         mode = radio_mode.value_selected
         params = current_params()
-        rgb = compose_raw_rgb(
-            raw_bands,
-            params,
-            mode,
-            s_mid.val,
-            s_ghs.val,
-            s_luma.val,
-            s_shelf.val,
-            s_smix.val,
-        )
-        denom = locked_denom["value"] or compute_denom(rgb, s_norm.val)
-        scaled = (rgb / np.float32(denom)) * np.float32(2.0 ** s_ev.val)
-        if soft_roll["active"]:
-            full = np.clip(np.arcsinh(scaled * np.float32(1.5)) / np.float32(np.arcsinh(1.5)), 0.0, 2.0).astype(np.float32)
-        else:
-            full = np.clip(scaled, 0.0, 2.0).astype(np.float32)
+        h, w = next(iter(raw_bands.values())).shape
+        stripe = max(64, int(export_stripe_rows))
+
+        denom = locked_denom["value"]
+        if denom is None:
+            rgb_prev = compose_raw_rgb(preview_bands, params, mode, s_mid.val, s_ghs.val, s_luma.val, s_shelf.val, s_smix.val)
+            denom = compute_denom(rgb_prev, s_norm.val)
+            del rgb_prev
 
         tif_path = next_available_path(out_dir, f"roman_wfi_{mode}_{active_space['name']}_f32", ".tif")
         meta_path = tif_path.with_suffix(".json")
         try:
             import tifffile
+
+            full = np.empty((h, w, 3), dtype=np.float32)
+            inv_denom = np.float32(1.0 / max(float(denom), 1e-6))
+            ev_scale = np.float32(2.0 ** s_ev.val)
+            roll_norm = np.float32(np.arcsinh(1.5))
+
+            for y0 in range(0, h, stripe):
+                y1 = min(h, y0 + stripe)
+                stripe_dict = {b: raw_bands[b][y0:y1, :] for b in present}
+                rgb_s = compose_raw_rgb(stripe_dict, params, mode, s_mid.val, s_ghs.val, s_luma.val, s_shelf.val, s_smix.val)
+                scaled_s = (rgb_s * inv_denom) * ev_scale
+                if soft_roll["active"]:
+                    full[y0:y1, :, :] = np.clip(np.arcsinh(scaled_s * np.float32(1.5)) / roll_norm, 0.0, 2.0).astype(np.float32)
+                else:
+                    full[y0:y1, :, :] = np.clip(scaled_s, 0.0, 2.0).astype(np.float32)
+                del stripe_dict, rgb_s, scaled_s
+
             tifffile.imwrite(tif_path, full)
             meta = {
                 "mode": mode,
@@ -795,6 +886,8 @@ def launch_viewer(
                 "shelf_mix": float(s_smix.val),
                 "mtf_mid": float(s_mid.val),
                 "ghs_b": float(s_ghs.val),
+                "project_manifest": str(manifest_path.resolve()) if manifest_path else None,
+                "footprints_csv": manifest.get("footprints_csv") if manifest else None,
                 "bands": {b: {"gain": params[b][0], "lift": params[b][1], "curve": params[b][2]} for b in present},
             }
             meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -802,7 +895,8 @@ def launch_viewer(
         except Exception as e:
             print("tifffile export failed:", e)
         finally:
-            del rgb, scaled, full
+            if "full" in locals():
+                del full
             gc.collect()
 
     btn_lock.on_clicked(on_renorm)
@@ -810,6 +904,7 @@ def launch_viewer(
     btn_sq.on_clicked(lambda _e: apply_frame_preset("square", preview_valid, ax, fig))
     btn_2x1.on_clicked(lambda _e: apply_frame_preset("horiz_2x1", preview_valid, ax, fig))
     btn_reset.on_clicked(on_reset)
+    btn_load.on_clicked(on_load_json)
     btn_exp.on_clicked(on_export)
 
     all_sliders = [s_shelf, s_smix, s_luma, s_ev, s_norm, s_mid, s_ghs]
@@ -822,7 +917,7 @@ def launch_viewer(
             "sliders": all_sliders,
             "radios": [radio_mode, radio_space],
             "checks": [checks],
-            "buttons": [btn_lock, btn_fit, btn_sq, btn_2x1, btn_reset, btn_exp],
+            "buttons": [btn_lock, btn_fit, btn_sq, btn_2x1, btn_reset, btn_load, btn_exp],
         },
     )
     sync_mode_colors("linear")
@@ -839,19 +934,25 @@ def main() -> None:
     parser.add_argument("--max-union-dim", type=int, default=8192, help="Max width/height for union WCS canvas (0=uncapped)")
     parser.add_argument("--workers", type=int, default=None, help="Max CPU worker threads (default: auto)")
     parser.add_argument("--ram-fraction", type=float, default=0.65, help="Fraction of available RAM to budget")
+    parser.add_argument("--export-stripe-rows", type=int, default=1024, help="Row stripe height for Export f32")
+    parser.add_argument("--no-cache", action="store_true", help="Disable _viewer_cache proxy reuse")
     parser.add_argument("--no-gui", action="store_true", help="Disable folder picker popups")
     args = parser.parse_args()
 
-    masters_dir, out_dir = resolve_viewer_dirs(args.masters_dir, args.out_dir, use_gui=not args.no_gui)
+    masters_dir, out_dir, manifest_path, manifest = resolve_viewer_dirs(args.masters_dir, args.out_dir, use_gui=not args.no_gui)
     launch_viewer(
-        masters_dir,
-        out_dir,
-        args.subsample,
-        args.width_desat,
-        args.color_space,
-        args.max_union_dim,
-        args.workers,
-        args.ram_fraction,
+        masters_dir=masters_dir,
+        out_dir=out_dir,
+        manifest_path=manifest_path,
+        manifest=manifest,
+        subsample=args.subsample,
+        width_desat=args.width_desat,
+        color_space=args.color_space,
+        max_union_dim=args.max_union_dim,
+        max_workers=args.workers,
+        ram_fraction=args.ram_fraction,
+        use_cache=not args.no_cache,
+        export_stripe_rows=args.export_stripe_rows,
     )
 
 
