@@ -859,7 +859,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=("auto", "single", "mosaic"), default="auto")
     parser.add_argument("--product-kind", choices=("auto", "coadd", "cal"), default="auto")
     parser.add_argument("--bands", type=str, default=None, help="Comma-separated bands, e.g. F062,F106,F146,F213")
-    parser.add_argument("--pixel-scale", type=float, default=0.11)
+    parser.add_argument("--pixel-scale", type=float, default=0.33) # default 0.11 arcsec/pixel
     parser.add_argument("--include-previews", action="store_true")
     parser.add_argument("--fetch-workers", type=int, default=8)
     parser.add_argument("--io-workers", type=int, default=4)
